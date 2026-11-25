@@ -4,6 +4,7 @@
 #include "WebSceneRenderer.h"
 
 #include <function/renderer/RenderWorld.h>
+#include <function/renderer/particle/ParticleComputePipeline.h>
 #include <function/renderer/particle/ParticleGpuGraphicsProgram.h>
 #include <function/renderer/particle/ParticleGpuRenderer.h>
 #include <function/renderer/particle/ParticleGpuRuntime.h>
@@ -331,6 +332,7 @@ struct WebParticleRuntime::State
     WebGpuRhiDevice *rhi = nullptr;
     WebSceneRenderer *scene = nullptr;
     std::shared_ptr<const ShaderCompilation> spriteGeometry;
+    std::shared_ptr<particle::ParticleComputeProgramCache> computePrograms;
     std::unique_ptr<particle::ParticleGpuGraphicsProgramCache> graphicsPrograms;
     std::unordered_map<uint64_t, std::unique_ptr<Graph>> graphs;
     std::unordered_map<uint64_t, std::unique_ptr<Emitter>> emitters;
@@ -376,6 +378,7 @@ struct WebParticleRuntime::State
         capacityLimitedEmitterGraphs.clear();
         capacityLimitedEmitterRevisions.clear();
         spriteGeometry.reset();
+        computePrograms.reset();
         graphicsPrograms.reset();
         rhi = nullptr;
         scene = nullptr;
@@ -403,6 +406,7 @@ bool WebParticleRuntime::Initialize(WebGpuRhiDevice &device, WebSceneRenderer &s
     }
     m_state->rhi = &device;
     m_state->scene = &scene;
+    m_state->computePrograms = std::make_shared<particle::ParticleComputeProgramCache>(device);
     m_state->graphicsPrograms = std::make_unique<particle::ParticleGpuGraphicsProgramCache>(device);
     constexpr uint32_t kRequiredParticleStorageBuffersPerStage = 12;
     const uint32_t availableStorageBuffers = device.GetCapabilities().limits.maxStorageBuffersPerStage;
@@ -617,6 +621,7 @@ std::string WebParticleRuntime::State::PrepareGraph(uint64_t graphInstanceId, Py
                     ShaderCodeTarget::Wgsl);
             }
             desc.shaderTargets = &compiled;
+            desc.programCache = computePrograms;
             desc.reflectedSpawnBindings = {
                 {0, rhi::BindingType::StorageBuffer, graph->burstRequests},
                 {1, rhi::BindingType::StorageBuffer, graph->spawnMetadata,

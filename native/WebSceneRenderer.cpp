@@ -10,6 +10,7 @@
 #include <function/renderer/SceneDrawRouting.h>
 #include <function/renderer/SceneMeshVisibility.h>
 #include <function/renderer/SceneShadowMeshDemand.h>
+#include <function/renderer/SceneSkyboxDraw.h>
 #include <function/renderer/lighting/ForwardPlusLightGrid.h>
 #include <function/renderer/lighting/ViewLighting.h>
 #include <function/renderer/shader/BuiltinSceneProgram.h>
@@ -35,7 +36,6 @@
 #include <function/resources/ShaderAsset/ShaderLoader.h>
 #include <function/scene/Camera.h>
 #include <function/scene/LightingData.h>
-#include <function/scene/PrimitiveMeshes.h>
 #include <function/scene/SceneManager.h>
 #include <function/scene/SceneRenderBridge.h>
 
@@ -1083,13 +1083,7 @@ void WebSceneRenderer::Prepare(const RenderViewPlan &plan, WebRenderGraph &graph
     for (const auto &draw : plan.draws)
         s.AddDraw(draw, false, draw.frustumVisible);
     if (s.skyEnabled && view.clearFlags == CameraClearFlags::Skybox && s.frame->Lighting()->skyboxMaterial) {
-        DrawCall sky;
-        sky.material = s.frame->Lighting()->skyboxMaterial;
-        sky.objectId = 0xFFFFFFFFFFFFFF00ULL;
-        sky.identity = RenderProxyHandle::Synthetic(RenderDomain::Skybox, sky.objectId).MakeDrawIdentity();
-        sky.meshVertices = &PrimitiveMeshes::GetSkyboxCubeVertices();
-        sky.meshIndices = &PrimitiveMeshes::GetSkyboxCubeIndices();
-        sky.indexCount = sky.meshIndices->size();
+        auto sky = MakeSceneSkyboxDraw(s.frame->Lighting()->skyboxMaterial);
         sky.castsShadows = false;
         s.AddDraw(sky, true);
     }
