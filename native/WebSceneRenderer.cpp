@@ -1,17 +1,24 @@
 #include "WebSceneRenderer.h"
+#include <function/renderer/CameraRenderOutput.h>
 #include "WebGpuRhiDevice.h"
 #include "WebIndexPacking.h"
 #include "WebRenderGraph.h"
 #include "WebTextureAssetLoad.h"
 #include "WebTextureUpload.h"
+#include <function/renderer/MeshVertexLayout.h>
 #include <function/renderer/RendererSelection.h>
+#include <function/renderer/SceneDrawRouting.h>
+#include <function/renderer/SceneMeshVisibility.h>
+#include <function/renderer/SceneShadowMeshDemand.h>
 #include <function/renderer/lighting/ForwardPlusLightGrid.h>
 #include <function/renderer/lighting/ViewLighting.h>
 #include <function/renderer/shader/BuiltinSceneProgram.h>
+#include <function/renderer/shader/ShaderViewBindings.h>
 
 #include <core/math/DepthConvention.h>
 #include <core/types/ColorSpace.h>
 #include <function/renderer/MaterialSamplerState.h>
+#include <function/renderer/MaterialBufferBinding.h>
 #include <function/renderer/RenderInstanceHistory.h>
 #include <function/renderer/RenderSurfaceRecords.h>
 #include <function/renderer/RenderViewHistory.h>
@@ -30,7 +37,7 @@
 #include <function/scene/LightingData.h>
 #include <function/scene/PrimitiveMeshes.h>
 #include <function/scene/SceneManager.h>
-#include <function/scene/SceneRenderExtractor.h>
+#include <function/scene/SceneRenderBridge.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -55,34 +62,30 @@ std::string SamplerIdentity(const MaterialTextureSampler &sampler)
            std::to_string(static_cast<uint32_t>(sampler.addressW));
 }
 
-bool PassIncludesDraw(const GraphCommandDesc &command, const DrawCall &draw, bool sky)
+SceneDrawMaterialBinding SelectPassDraw(const GraphCommandDesc &command, const DrawCall &draw, bool sky,
+                                       bool gpuVisibility = false)
 {
     const bool shadow = command.type == GraphCommandType::DrawShadowCasters;
     if (!draw.material || sky != (command.type == GraphCommandType::DrawSkybox) ||
-        (shadow ? !draw.castsShadows : !draw.frustumVisible))
-        return false;
+        (shadow ? !draw.castsShadows : !gpuVisibility && !draw.frustumVisible))
+        return {};
     const auto &source = draw.material;
-    if (!sky && (source->GetRenderQueue() < command.queueMin || source->GetRenderQueue() > command.queueMax))
-        return false;
-    if (command.rendererSelection && !command.rendererSelection->Find(draw.identity))
-        return false;
-    const auto &tag = source->GetPassTag();
-    if (!sky && !command.passTag.empty() &&
-        ((command.overrideMaterialValue && tag != command.passTag) ||
-         (!command.overrideMaterialValue && !tag.empty() && tag != command.passTag)))
-        return false;
-    const auto &material = command.rendererSelection       ? command.rendererSelection->Material()
-                           : command.overrideMaterialValue ? command.overrideMaterialValue
-                                                           : source;
+    const bool hasOverride = command.rendererSelection || command.overrideMaterialValue;
+    if (!sky && !SceneDrawMatchesSource(source->GetRenderQueue(), source->GetPassTag(), command.queueMin,
+                                        command.queueMax, command.passTag, hasOverride))
+        return {};
+    const auto binding = ResolveSceneDrawMaterial(draw, source, command.rendererSelection.get(),
+                                                  command.overrideMaterialValue);
+    if (!binding.material)
+        return {};
+    const auto &material = *binding.material;
+    if (material->GetRenderState().cullMode == MaterialCullMode::FrontAndBack)
+        return {};
     const auto &artifact = material->GetSelectedShaderArtifact();
-    if (!artifact || (shadow && !artifact->FindVariant(ShaderCompileTarget::Shadow)))
-        return false;
-    const bool deferred = artifact->FindVariant(ShaderCompileTarget::GBuffer) != nullptr;
-    const bool thinSheet = artifact->FindVariant(ShaderCompileTarget::ThinSurface) != nullptr;
-    return (command.materialFilter != GraphMaterialFilter::DeferredCompatible || deferred) &&
-           (command.materialFilter != GraphMaterialFilter::DeferredUnsupported || !deferred) &&
-           (command.materialFilter != GraphMaterialFilter::ThinSheet || thinSheet) &&
-           (command.materialFilter != GraphMaterialFilter::OrdinaryTransparent || !thinSheet);
+    if (!artifact || (shadow && !artifact->FindVariant(ShaderCompileTarget::Shadow)) ||
+        !SceneDrawMatchesMaterial(command.materialFilter, artifact.get()))
+        return {};
+    return binding;
 }
 
 UniformBufferObject CameraUniform(const RenderViewData &view, const glm::mat4 &projection,
@@ -104,8 +107,6 @@ struct WebSceneRenderer::Impl
 {
     WebGpuRhiDevice *device = nullptr;
     rhi::BindingLayoutHandle viewLayout;
-    rhi::BindingLayoutHandle partitionViewLayout;
-    rhi::BindingLayoutDesc viewLayoutDescription;
     uint32_t width = 0, height = 0;
     uint32_t shadowResolution = 0;
     Texture depth;
@@ -113,18 +114,17 @@ struct WebSceneRenderer::Impl
     bool skyEnabled = true, shadowsEnabled = true;
     uint64_t frameIndex = 0;
     EngineGlobalsUBO frameGlobals;
-    SceneRenderExtractor extractor;
-    SceneRenderer culler;
-    RenderWorldSnapshot world;
     std::shared_ptr<const RenderWorldFrame> frame;
     std::shared_ptr<const RenderViewData> view;
     rhi::RenderTextureRegistry renderTextures;
     uint32_t outputWidth = 1, outputHeight = 1;
     std::shared_ptr<const lighting::ForwardPlusGridPipeline> gridProgram;
+    std::shared_ptr<const SceneMeshVisibilityProgram> visibilityProgram;
     Buffer dummy;
     std::vector<glm::mat4> modelValues, boneValues;
     std::vector<GPUSkinInstanceData> skinValues;
     std::vector<GPUInstanceAuxData> instanceValues;
+    std::vector<SceneMeshInstanceSeed> instanceSeeds;
 
     struct TextureEntry
     {
@@ -161,7 +161,7 @@ struct WebSceneRenderer::Impl
             MaterialPassPipelineDescriptor pass;
             std::unique_ptr<SceneMaterialPass> pipeline;
         };
-        std::unordered_map<const GraphCommandDesc *, Program> programs;
+        std::unordered_map<const GraphCommandDesc *, std::array<Program, 2>> programs;
     };
     struct ViewResources
     {
@@ -174,13 +174,13 @@ struct WebSceneRenderer::Impl
         std::shared_ptr<const rhi::BufferResource> surfaceRecords;
         std::vector<Buffer> shadowCameras, shadowParameters;
         Texture shadow;
-        Texture transparentLayer;
-        rhi::BindGroupHandle fullscreenGroup;
+        rhi::BindGroupDesc particleViewDescription;
+        rhi::BindGroupHandle particleDefaultGroup, particleMaskGroup;
+        rhi::TextureViewHandle particleMaskView;
         FullscreenViewBindings fullscreenBindings;
-        rhi::BindGroupHandle partitionGroup;
-        rhi::TextureViewHandle partitionLayer;
         std::array<rhi::BufferHandle, 6> fullscreenBuffers{};
         std::unique_ptr<lighting::ForwardPlusLightGrid> grid;
+        std::unique_ptr<SceneMeshVisibilityFrame> visibility;
         bool usesGrid = false;
         rhi::TextureViewHandle fullscreenShadow;
         std::shared_ptr<const RenderGraphDescription> graph;
@@ -206,24 +206,32 @@ struct WebSceneRenderer::Impl
         Material *material = nullptr;
         std::shared_ptr<const RenderPoseValue> previousPose;
         uint32_t instance = 0;
-        bool sky = false, ready = false;
+        uint32_t directInstance = 0;
+        uint32_t visibilityBatch = UINT32_MAX;
+        bool sky = false, gpuVisibility = false, visibilityHead = false;
     };
     glm::mat4 preparedProjection{1.0f};
     glm::mat4 preparedViewProjection{1.0f};
     glm::vec2 preparedJitter{0.0f};
     std::vector<Draw> draws;
-    std::vector<size_t> orderedDraws;
+    struct OrderedDraw
+    {
+        size_t index;
+        float depth;
+        SceneDrawMaterialBinding binding;
+    };
+    std::vector<OrderedDraw> orderedDraws;
+    SceneMeshVisibilityPlan visibilityPlan;
 
     ~Impl()
     {
         if (!device)
             return;
         for (auto &[id, view] : views) {
-            device->Release(view.fullscreenGroup);
-            device->Release(view.partitionGroup);
+            device->Release(view.particleDefaultGroup);
+            device->Release(view.particleMaskGroup);
         }
         device->Release(viewLayout);
-        device->Release(partitionViewLayout);
     }
 
     void PrepareLighting(const RenderViewData &view, WebRenderGraph &graph,
@@ -298,16 +306,14 @@ struct WebSceneRenderer::Impl
             handles[2] = current->grid->Frame(0).lightMasks;
         }
         const auto shadow = current->shadow->GetView();
-        const auto layer = current->transparentLayer ? current->transparentLayer->GetView() : rhi::TextureViewHandle{};
-        const bool baseChanged = handles != current->fullscreenBuffers || current->fullscreenShadow != shadow;
-        const bool layerChanged = current->partitionLayer != layer;
-        if (!baseChanged && !layerChanged)
+        if (handles == current->fullscreenBuffers && current->fullscreenShadow == shadow)
             return;
         rhi::BindGroupDesc group;
         group.layout = viewLayout;
-        group.textureCount = 2;
+        group.textureCount = 3;
         group.textures[0] = {0, rhi::BindingType::SampledTexture, shadow, {}, true};
         group.textures[1] = {6, rhi::BindingType::Sampler, {}, current->shadow->GetSampler(), false};
+        group.textures[2] = SunShadowMaskBinding(white->GetView());
         const std::array<uint32_t, 6> bindings{1, 2, 3, 4, 5, 7};
         for (size_t index = 0; index < buffers.size(); ++index) {
             const auto &buffer = buffers[index];
@@ -318,40 +324,22 @@ struct WebSceneRenderer::Impl
                 group.buffers[group.bufferCount - 1].byteSize = index == 1 ? current->grid->Frame(0).headerCapacityBytes
                                                                            : current->grid->Frame(0).maskCapacityBytes;
         }
-        if (baseChanged) {
-            for (uint32_t index = 0; index < group.bufferCount; ++index) {
-                const auto &binding = group.buffers[index];
-                current->fullscreenBindings.buffers[binding.binding] = binding;
-            }
-            for (uint32_t index = 0; index < group.textureCount; ++index) {
-                const auto &binding = group.textures[index];
-                current->fullscreenBindings.textures[binding.binding] = binding;
-            }
-            device->Release(current->fullscreenGroup);
-            current->fullscreenGroup = device->CreateBindGroup(group);
-            current->fullscreenBuffers = handles;
-            current->fullscreenShadow = shadow;
+        for (uint32_t index = 0; index < group.bufferCount; ++index) {
+            const auto &binding = group.buffers[index];
+            current->fullscreenBindings.buffers[binding.binding] = binding;
         }
-        if (layer.IsValid()) {
-            if (!partitionViewLayout.IsValid()) {
-                auto descriptor = viewLayoutDescription;
-                auto &entry = descriptor.entries[descriptor.entryCount++];
-                entry.binding = kTransparentLayerViewBinding;
-                entry.visibility = rhi::ShaderStage::Fragment;
-                entry.type = rhi::BindingType::SampledTexture;
-                entry.sampleType = rhi::TextureSampleType::Uint;
-                partitionViewLayout = device->CreateBindingLayout(descriptor);
-            }
-            group.layout = partitionViewLayout;
-            group.textures[group.textureCount++] = {kTransparentLayerViewBinding, rhi::BindingType::SampledTexture,
-                                                    layer};
-            device->Release(current->partitionGroup);
-            current->partitionGroup = device->CreateBindGroup(group);
-        } else if (layerChanged) {
-            device->Release(current->partitionGroup);
-            current->partitionGroup = {};
+        for (uint32_t index = 0; index < group.textureCount; ++index) {
+            const auto &binding = group.textures[index];
+            current->fullscreenBindings.textures[binding.binding] = binding;
         }
-        current->partitionLayer = layer;
+        device->Release(current->particleDefaultGroup);
+        device->Release(current->particleMaskGroup);
+        current->particleViewDescription = group;
+        current->particleDefaultGroup = {};
+        current->particleMaskGroup = {};
+        current->particleMaskView = {};
+        current->fullscreenBuffers = handles;
+        current->fullscreenShadow = shadow;
     }
 
     void Upload(Buffer &buffer, const void *data, uint64_t bytes, rhi::BufferUsageFlags usage)
@@ -454,11 +442,11 @@ struct WebSceneRenderer::Impl
         // Shared engine primitives have one geometry publication, independent
         // of the renderer-local inline version (as on the native mesh path).
         const uint64_t revision = IsBuiltinMeshGuid(draw.meshAssetGuid) ? uint64_t{1} : draw.meshRuntimeVersion;
-        const bool changed = !result.indices || result.owner != draw.meshDataOwner || result.revision != revision ||
-            result.sourceVertices != draw.meshVertices ||
-            result.sourceIndices != draw.meshIndices || result.sourceFormat != draw.meshIndexFormat ||
-            result.vertexCount != draw.meshVertices->size() || result.indexCount != draw.meshIndices->size() ||
-            (draw.forceBufferUpdate && result.lastFrame != frameIndex);
+        const bool changed =
+            !result.indices || result.owner != draw.meshDataOwner || result.revision != revision ||
+            result.sourceVertices != draw.meshVertices || result.sourceIndices != draw.meshIndices ||
+            result.sourceFormat != draw.meshIndexFormat || result.vertexCount != draw.meshVertices->size() ||
+            result.indexCount != draw.meshIndices->size() || (draw.forceBufferUpdate && result.lastFrame != frameIndex);
         if (changed) {
             // Earlier draws captured during this Prepare must retain their
             // bytes. Otherwise queue-ordered writes can reuse the allocation:
@@ -506,16 +494,16 @@ struct WebSceneRenderer::Impl
         result.lastFrame = frameIndex;
         return result;
     }
-    void AddDraw(const DrawCall &source, bool sky = false)
+    void AddDraw(const DrawCall &source, bool sky = false, bool cameraVisible = true, bool gpuVisibility = false)
     {
         if (!source.meshVertices || !source.meshIndices || !source.indexCount || !source.material)
-            return;
-        if (source.material->GetRenderState().cullMode == MaterialCullMode::FrontAndBack)
             return;
         auto &mesh = ResolveGeometry(source);
         Draw draw;
         draw.source = source;
+        draw.source.frustumVisible = cameraVisible;
         draw.sky = sky;
+        draw.gpuVisibility = gpuVisibility;
         draw.material = &ResolveMaterial(source, sky);
         draw.vertices = mesh.vertices;
         draw.indices = mesh.indices;
@@ -526,7 +514,17 @@ struct WebSceneRenderer::Impl
             draw.vertexBuffer = AcceptedBuffer(draw.residentVertices);
         } else
             draw.vertexBuffer = mesh.vertices->GetBuffer();
-        draw.instance = static_cast<uint32_t>(modelValues.size());
+        draw.instance = static_cast<uint32_t>(draws.size());
+        if (current->useMotion)
+            if (const auto *previous = current->motion.Previous(source.identity, source.skinContinuity, source.devicePose))
+                draw.previousPose = previous->devicePose.value;
+        draws.push_back(std::move(draw));
+    }
+
+    void PrepareDirectInstance(Draw &draw)
+    {
+        const auto &source = draw.source;
+        draw.directInstance = static_cast<uint32_t>(modelValues.size());
         modelValues.push_back(source.worldMatrix);
         const auto *previous = current->useMotion
                                    ? current->motion.Previous(source.identity, source.skinContinuity, source.devicePose)
@@ -551,14 +549,55 @@ struct WebSceneRenderer::Impl
                                      (previous ? kGPUInstanceAuxFlagValidHistory : 0u) |
                                          (source.receivesShadows ? 0u : kGPUInstanceAuxFlagNoReceiveShadows),
                                      source.layerMask};
-        if (previous)
-            draw.previousPose = previous->devicePose.value;
         auxiliary.poseIndices.w = source.surfaceId;
         ApplyDevicePose(auxiliary, source.devicePose, previous ? &previous->devicePose : nullptr);
         instanceValues.push_back(auxiliary);
-        draws.push_back(std::move(draw));
     }
-    bool BindResources(const Draw &draw, uint32_t shadowView, const ShaderResourceLayout &resource,
+
+    void PrepareVisibility(const RenderViewData &camera)
+    {
+        visibilityPlan.Clear();
+        instanceSeeds.clear();
+        for (auto &draw : draws) {
+            if (!draw.gpuVisibility) {
+                visibilityPlan.BreakBatch();
+                continue;
+            }
+            const auto &source = draw.source;
+            const auto location =
+                visibilityPlan.Add(source, static_cast<uint32_t>(instanceSeeds.size()),
+                                   {source.material.get(), source.parameterBlock.get(),
+                                    PoseAllocations(source.devicePose, {draw.previousPose}),
+                                    SceneMeshBufferKey(draw.vertexBuffer),
+                                    SceneMeshBufferKey(draw.indices->GetBuffer()),
+                                    draw.indexFormat, source.indexCount, source.indexStart, source.vertexStart});
+            draw.visibilityBatch = location.batch;
+            draw.visibilityHead = location.head;
+            instanceSeeds.push_back(MakeSceneMeshInstanceSeed(source, current->useMotion ? &current->motion : nullptr));
+        }
+        if (!visibilityPlan.FitsDevice(device->GetCapabilities())) {
+            for (auto &draw : draws)
+                draw.gpuVisibility = false;
+            visibilityPlan.Clear();
+            instanceSeeds.clear();
+        }
+        if (!visibilityPlan.candidates.empty() && !current->visibility) {
+            if (!visibilityProgram)
+                visibilityProgram = std::make_shared<SceneMeshVisibilityProgram>(
+                    *device, LoadBuiltinSceneProgram(BuiltinSceneProgram::MeshVisibility));
+            current->visibility = std::make_unique<SceneMeshVisibilityFrame>(visibilityProgram);
+        }
+        if (current->visibility) {
+            Frustum frustum;
+            frustum.ExtractFromMatrix(camera.viewProjection);
+            const auto &culler = SceneRenderBridge::Instance().GetSceneRenderer();
+            current->visibility->Prepare(visibilityPlan.candidates, visibilityPlan.batches, frustum, camera.cullingMask,
+                                         culler.IsFrustumCullingEnabled() ? (1u << Frustum::Count) - 1u : 0u,
+                                         visibilityPlan.batchBounds, instanceSeeds);
+        }
+    }
+    bool BindResources(const Draw &draw, uint32_t shadowView, bool visibleInstances,
+                       const rhi::TextureResource *sunShadowMask, const ShaderResourceLayout &resource,
                        rhi::BindGroupDesc &group)
     {
         const auto &binding = resource.binding;
@@ -575,14 +614,10 @@ struct WebSceneRenderer::Impl
                     property = &found->second;
             }
             if (binding.type == rhi::BindingType::StorageBuffer) {
-                auto buffer = material.GetBuffer(resource.name);
-                if (draw.source.parameterBlock) {
-                    const auto updated = draw.source.parameterBlock->buffers.find(resource.name);
-                    if (updated != draw.source.parameterBlock->buffers.end())
-                        buffer = updated->second;
-                }
-                if (!buffer)
-                    throw std::invalid_argument("Scene material buffer is not assigned: " + resource.name);
+                const auto buffer = ResolveMaterialBuffer(material, draw.source.parameterBlock.get(), resource.name);
+                if (!buffer || !buffer->GetLastWriteSubmission().IsValid())
+                    return false;
+                ValidateMaterialBufferBinding(resource, *buffer);
                 addBuffer(AcceptedBuffer(buffer), buffer->GetByteSize());
                 return true;
             }
@@ -630,9 +665,9 @@ struct WebSceneRenderer::Impl
             case 7:
                 addOwned(current->shadowParameters[shadowView]);
                 return true;
-            case kTransparentLayerViewBinding:
-                group.textures[group.textureCount++] = {binding.binding, binding.type,
-                                                        current->transparentLayer->GetView()};
+            case kSunShadowMaskViewBinding:
+                group.textures[group.textureCount++] = {
+                    binding.binding, binding.type, (sunShadowMask ? sunShadowMask : white.get())->GetView(), {}, false};
                 return true;
             }
         }
@@ -647,17 +682,28 @@ struct WebSceneRenderer::Impl
             case 5:
                 if (pose)
                     addBuffer(AcceptedBuffer(pose->models), pose->models->GetByteSize());
+                else if (visibleInstances)
+                    addBuffer(current->visibility->GetBuffer(visibility::InstanceModels),
+                              current->visibility->GetBufferSize(visibility::InstanceModels));
                 else
                     addOwned(current->models);
                 return true;
             case 2:
-                addOwned(current->skins);
+                if (visibleInstances)
+                    addBuffer(current->visibility->GetBuffer(visibility::InstanceSkins),
+                              current->visibility->GetBufferSize(visibility::InstanceSkins));
+                else
+                    addOwned(current->skins);
                 return true;
             case 3:
                 addOwned(current->bones);
                 return true;
             case 4:
-                addOwned(current->instances);
+                if (visibleInstances)
+                    addBuffer(current->visibility->GetBuffer(visibility::InstanceAux),
+                              current->visibility->GetBufferSize(visibility::InstanceAux));
+                else
+                    addOwned(current->instances);
                 return true;
             case 6:
                 if (pose)
@@ -670,27 +716,26 @@ struct WebSceneRenderer::Impl
         throw std::invalid_argument("Unsupported scene resource: " + resource.name);
     }
     void RecordDraw(const rhi::GraphicsCommandEncoder &commands, const Draw &draw, const GraphCommandDesc &command,
-                    MaterialPassPipelineDescriptor descriptor, uint32_t shadowView = UINT32_MAX)
+                    const SceneDrawMaterialBinding &binding, MaterialPassPipelineDescriptor descriptor,
+                    const rhi::TextureResource *sunShadowMask,
+                    uint32_t shadowView = UINT32_MAX,
+                    bool visibleInstances = false)
     {
-        const auto material = command.rendererSelection       ? command.rendererSelection->Material()
-                              : command.overrideMaterialValue ? command.overrideMaterialValue
-                                                              : draw.source.material;
-        auto parameters = command.overrideMaterialValue ? nullptr : draw.source.parameterBlock;
-        if (command.rendererSelection)
-            parameters = *command.rendererSelection->Find(draw.source.identity);
+        const auto &material = *binding.material;
+        const auto parameters = binding.parameters ? *binding.parameters : nullptr;
         descriptor.target = command.shaderTarget;
         if (command.type == GraphCommandType::DrawShadowCasters)
             descriptor.target = ShaderCompileTarget::Shadow;
         else
             descriptor.invertCulling = view->invertCulling;
-        auto &program = draw.material->programs[&command];
+        auto &program = draw.material->programs[&command][visibleInstances];
         if (!program.pipeline || program.artifact != material->GetSelectedShaderArtifact() ||
             !(program.state == material->GetRenderState()) || program.pass != descriptor) {
             program.artifact = material->GetSelectedShaderArtifact();
             program.state = material->GetRenderState();
             program.pass = descriptor;
-            program.pipeline =
-                std::make_unique<SceneMaterialPass>(*device, program.artifact, program.state, descriptor);
+            program.pipeline = std::make_unique<SceneMaterialPass>(*device, program.artifact, program.state, descriptor,
+                                                                   visibleInstances);
         }
         const uint32_t slot = shadowView == UINT32_MAX ? 0 : shadowView;
         Draw bound = draw;
@@ -698,7 +743,9 @@ struct WebSceneRenderer::Impl
         bound.source.parameterBlock = parameters;
         if (!program.pipeline->Prepare(
                 material, parameters,
-                [&](const auto &resource, auto &group) { return BindResources(bound, shadowView, resource, group); },
+                [&](const auto &resource, auto &group) {
+                    return BindResources(bound, shadowView, visibleInstances, sunShadowMask, resource, group);
+                },
                 slot))
             return;
         program.pipeline->Bind(commands, slot);
@@ -706,10 +753,19 @@ struct WebSceneRenderer::Impl
         commands.BindIndexBuffer(draw.indices->GetBuffer(), draw.indexFormat == MeshIndexFormat::UInt16
                                                                 ? rhi::IndexFormat::Uint16
                                                                 : rhi::IndexFormat::Uint32);
-        commands.DrawIndexed(draw.source.indexCount, 1, draw.source.indexStart, draw.source.vertexStart, draw.instance);
-        if (UsesInstanceMotion(descriptor.target))
-            current->motion.Record(draw.source.identity, draw.source.worldMatrix, draw.source.skinBoneMatrices,
-                                   draw.source.skinContinuity, draw.source.devicePose);
+        if (visibleInstances)
+            current->visibility->DrawIndexed(draw.visibilityBatch, commands);
+        else
+            commands.DrawIndexed(draw.source.indexCount, 1, draw.source.indexStart, draw.source.vertexStart,
+                                 draw.directInstance);
+        if (UsesInstanceMotion(descriptor.target)) {
+            const auto count = visibleInstances ? visibilityPlan.batches[draw.visibilityBatch].instanceCount : 1u;
+            for (uint32_t index = draw.instance; index < draw.instance + count; ++index) {
+                const auto &source = draws[index].source;
+                current->motion.Record(source.identity, source.worldMatrix, source.skinBoneMatrices,
+                                       source.skinContinuity, source.devicePose);
+            }
+        }
     }
 };
 
@@ -723,7 +779,7 @@ bool WebSceneRenderer::Initialize(WebGpuRhiDevice &device)
     auto &s = *m_impl;
     s.device = &device;
     rhi::BindingLayoutDesc viewLayout;
-    viewLayout.entryCount = 8;
+    viewLayout.entryCount = kSunShadowMaskViewBinding + 1;
     for (uint32_t binding = 0; binding < 8; ++binding) {
         auto &entry = viewLayout.entries[binding];
         entry.binding = binding;
@@ -738,10 +794,12 @@ bool WebSceneRenderer::Initialize(WebGpuRhiDevice &device)
     viewLayout.entries[5].visibility = rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment;
     viewLayout.entries[6].samplerType = rhi::SamplerBindingType::NonFiltering;
     viewLayout.entries[7].visibility = rhi::ShaderStage::Vertex;
-    s.viewLayoutDescription = viewLayout;
+    viewLayout.entries[kSunShadowMaskViewBinding].binding = kSunShadowMaskViewBinding;
+    viewLayout.entries[kSunShadowMaskViewBinding].type = rhi::BindingType::SampledTexture;
+    viewLayout.entries[kSunShadowMaskViewBinding].visibility = rhi::ShaderStage::Fragment;
     s.viewLayout = device.CreateBindingLayout(viewLayout);
-    s.extractor.SetMaterialPreparation(
-        [](const std::shared_ptr<InxMaterial> &material) { ShaderLoader::PrepareMaterial(*material); });
+    SceneRenderExtractor::SetMaterialPreparation(
+        [this](const std::shared_ptr<InxMaterial> &material) { PrepareMaterial(*material); });
     const auto solid = [&](std::array<uint8_t, 4> pixel, bool srgb) {
         TextureCpuData data;
         data.dimension = TextureDimension::Texture2D;
@@ -783,6 +841,13 @@ std::shared_ptr<rhi::RenderTexture> WebSceneRenderer::LoadRenderTexture(const st
     auto &s = *m_impl;
     return s.renderTextures.Load(*s.device, guid, std::move(description), SceneManager::Instance().CurrentWorld().id,
                                  s.outputWidth, s.outputHeight);
+}
+
+void WebSceneRenderer::PrepareMaterial(InxMaterial &material)
+{
+    ShaderLoader::PrepareMaterial(material);
+    if (material.NeedsTextureAssetResolution())
+        material.ResolveRenderTextureAssets([this](const std::string &guid) { return LoadRenderTexture(guid); });
 }
 
 void WebSceneRenderer::StageFrame(const EngineGlobalsUBO &frame)
@@ -852,35 +917,76 @@ WebSceneRenderer::ResolveRayLitTexture(const InxMaterial &material, const Render
     return CaptureRayTexturePageSource(*s.device, entry.rayView, registry.GetAssetContentGeneration(guid), pageClass);
 }
 
-std::shared_ptr<const RenderViewPlan> WebSceneRenderer::Capture(uint32_t width, uint32_t height, Camera &camera,
-                                                                RenderPipelineCallback &pipeline,
-                                                                const FullscreenPipelineCache &programs)
+void WebSceneRenderer::ConfigureCamera(Camera &camera)
 {
     auto &s = *m_impl;
-    camera.SetScreenDimensions(width, height);
-    if (camera.GetRenderToTexture() && !camera.GetTargetTexture() && !camera.GetTargetTextureGuid().empty())
-        camera.SetTargetTexture(LoadRenderTexture(camera.GetTargetTextureGuid()));
-    if (camera.WantsMemoryOutput())
-        camera.PrepareMemoryOutput(*s.device);
-    (void)s.extractor.ExtractCameraFrame(s.world, &camera);
-    const auto frame = s.world.Acquire();
-    const auto &view = frame->PrimaryView();
+    const auto output = PrepareCameraRenderOutput(camera, *s.device,
+                                                  [this](const std::string &guid) { return LoadRenderTexture(guid); });
+    const auto target = output ? output->Acquire() : nullptr;
+    ConfigureCameraRenderExtent(camera, target.get(), s.outputWidth, s.outputHeight);
+}
+
+bool WebSceneRenderer::CaptureViews(RenderWorldPublication &publication, const RenderWorldPublication *previous,
+                                    RenderPipelineCallback &pipeline, const FullscreenPipelineCache &programs)
+{
     RenderViewCaptureServices services;
-    services.culler = &s.culler;
-    services.includeShadowCasters = s.shadowsEnabled;
-    services.prepareMaterial = [](const auto &material) { ShaderLoader::PrepareMaterial(*material); };
+    services.culler = &SceneRenderBridge::Instance().GetSceneRenderer();
+    services.includeShadowCasters = m_impl->shadowsEnabled;
+    services.prepareMaterial = [this](const auto &material) { PrepareMaterial(*material); };
     services.acquireProgram = [&programs](const auto &name) { return programs.AcquireProgram(name); };
-    ScriptableRenderContext context(frame, view, std::move(services));
-    pipeline.RenderSelectedView(context, context.GetView());
-    return context.CapturePlan();
+    for (const auto &view : publication.world->Views()) {
+        if (view.editorView || publication.plans.count(view.cameraId))
+            continue;
+        auto selected = publication.viewParticipation.find(view.cameraId);
+        if (selected == publication.viewParticipation.end()) {
+            const bool visible = previous && previous->viewParticipation.count(view.cameraId)
+                                     ? previous->viewParticipation.at(view.cameraId)
+                                     : pipeline.ShouldRenderView(view);
+            selected = publication.viewParticipation.emplace(view.cameraId, visible).first;
+        }
+        if (!selected->second || (view.renderToTexture && !view.outputGeneration)) {
+            ScriptableRenderContext context(publication.world, view, services, true);
+            context.SkipView();
+            publication.plans.emplace(view.cameraId, context.CapturePlan());
+        }
+    }
+    if (!publication.PrepareWorldUI(pipeline, previous))
+        return false;
+    if (publication.world->IsPausedAuthorPresentation()) {
+        for (const auto &view : publication.world->Views()) {
+            if (view.editorView || publication.plans.count(view.cameraId))
+                continue;
+            ScriptableRenderContext context(publication.world, view, services, true);
+            if (!publication.PrepareViewUI(pipeline, context))
+                return false;
+        }
+    }
+    for (const auto &view : publication.world->Views()) {
+        if (view.editorView || publication.plans.count(view.cameraId))
+            continue;
+        ScriptableRenderContext context(publication.world, view, services, true);
+        context.SetWorldUISnapshot(publication.worldUI);
+        if (auto prepared = publication.preparedUI.find(view.cameraId); prepared != publication.preparedUI.end())
+            context.SetScreenUISnapshot(prepared->second);
+        pipeline.Render(context, context.GetView());
+        const auto plan = context.CapturePlan();
+        if (plan->state == RenderViewPlanState::Pending) {
+            if (plan->ui)
+                publication.preparedUI.insert_or_assign(view.cameraId, plan->ui);
+            return false;
+        }
+        if (plan->state == RenderViewPlanState::Submitted && !plan->ui)
+            return false;
+        publication.plans.emplace(view.cameraId, plan);
+    }
+    return true;
 }
 
 std::vector<MaterialTextureRead> WebSceneRenderer::CollectMaterialTextureReads(const RenderViewPlan &plan,
-                                                                               const WebRenderGraph &graph) const
+                                                                               const RenderGraphDescription &graph) const
 {
     std::vector<MaterialTextureRead> reads;
-    for (const auto index : graph.ExecutionOrder()) {
-        const auto &pass = graph.Description().passes[index];
+    for (const auto &pass : graph.passes) {
         const auto *command = pass.PrimaryCommand();
         if (!command)
             continue;
@@ -896,14 +1002,9 @@ std::vector<MaterialTextureRead> WebSceneRenderer::CollectMaterialTextureReads(c
             }
         };
         const auto visit = [&](const DrawCall &draw) {
-            const auto &override =
-                command->rendererSelection ? command->rendererSelection->Material() : command->overrideMaterialValue;
-            const auto &material = override ? override : draw.material;
-            if (material && !material->GetRenderTextures().empty() && draw.material &&
-                draw.material->GetRenderState().cullMode != MaterialCullMode::FrontAndBack &&
-                PassIncludesDraw(*command, draw, false)) {
-                visitMaterial(material);
-            }
+            const auto binding = SelectPassDraw(*command, draw, false);
+            if (binding.material)
+                visitMaterial(*binding.material);
         };
         switch (command->type) {
         case GraphCommandType::DrawRenderers:
@@ -925,6 +1026,7 @@ std::vector<MaterialTextureRead> WebSceneRenderer::CollectMaterialTextureReads(c
             break;
         }
     }
+    CanonicalizeMaterialTextureReads(reads);
     return reads;
 }
 
@@ -940,7 +1042,6 @@ void WebSceneRenderer::Prepare(const RenderViewPlan &plan, WebRenderGraph &graph
     const uint32_t width = s.width, height = s.height;
     auto &resources = *s.current;
     const auto &attachments = graph.GetViewAttachments();
-    resources.transparentLayer = attachments.transparentLayer;
     const bool newGraph = resources.graph != plan.graph;
     if (newGraph) {
         const bool topologyChanged = !resources.graph || !RenderGraphTopologyEquals(*resources.graph, *plan.graph);
@@ -977,23 +1078,29 @@ void WebSceneRenderer::Prepare(const RenderViewPlan &plan, WebRenderGraph &graph
     s.instanceValues.clear();
     s.boneValues.assign(1, glm::mat4(1));
     const auto &visible = plan.culling.visibleRenderers.DrawCalls();
-    const auto &casters = plan.culling.shadowCasters.DrawCalls();
+    s.PrepareLighting(view, graph, {visible, plan.draws});
+    const auto &shadowFrame = resources.viewLighting.Lights().GetShadowFrame();
+    const SceneShadowMeshDemand shadowDemand(shadowFrame);
+    const bool useVisibility =
+        std::any_of(graph.ExecutionOrder().begin(), graph.ExecutionOrder().end(), [&](const auto index) {
+            const auto *command = graph.Description().passes[index].PrimaryCommand();
+            return command && UsesUnorderedSceneMeshBatches(*command);
+        });
     std::unordered_set<RenderDrawIdentity, RenderDrawIdentityHash> visibleDraws;
     visibleDraws.reserve(visible.size());
-    for (const auto &draw : visible) {
-        visibleDraws.insert(draw.identity);
-        s.AddDraw(draw);
-    }
-    // Camera visibility and camera layers do not remove a light's casters.
-    for (const auto &draw : casters) {
-        if (draw.castsShadows && !visibleDraws.count(draw.identity)) {
-            auto shadowOnly = draw;
-            shadowOnly.frustumVisible = false;
-            s.AddDraw(shadowOnly);
-        }
+    for (const auto &draw : visible)
+        if (draw.frustumVisible)
+            visibleDraws.insert(draw.identity);
+    for (const auto &draw : plan.world->DrawCalls().drawCalls) {
+        if (!draw.material)
+            continue;
+        const bool gpuVisibility = useVisibility && !draw.skinBoneMatrices && IsSceneMeshVisibilityMaterial(*draw.material);
+        const bool cameraVisible = visibleDraws.find(draw.identity) != visibleDraws.end();
+        if (cameraVisible || shadowDemand.Includes(draw))
+            s.AddDraw(draw, false, cameraVisible, gpuVisibility);
     }
     for (const auto &draw : plan.draws)
-        s.AddDraw(draw);
+        s.AddDraw(draw, false, draw.frustumVisible);
     if (s.skyEnabled && view.clearFlags == CameraClearFlags::Skybox && s.frame->Lighting()->skyboxMaterial) {
         DrawCall sky;
         sky.material = s.frame->Lighting()->skyboxMaterial;
@@ -1005,6 +1112,19 @@ void WebSceneRenderer::Prepare(const RenderViewPlan &plan, WebRenderGraph &graph
         sky.castsShadows = false;
         s.AddDraw(sky, true);
     }
+    s.PrepareVisibility(view);
+    std::vector<const GraphCommandDesc *> directPasses;
+    for (const auto index : graph.ExecutionOrder()) {
+        const auto *command = graph.Description().passes[index].PrimaryCommand();
+        if (command && command->type == GraphCommandType::DrawRenderers && !UsesUnorderedSceneMeshBatches(*command))
+            directPasses.push_back(command);
+    }
+    for (auto &draw : s.draws)
+        if (!draw.gpuVisibility || (!shadowFrame.views.empty() && draw.source.castsShadows) ||
+            std::any_of(directPasses.begin(), directPasses.end(), [&](const auto *command) {
+                return SelectPassDraw(*command, draw.source, draw.sky).material != nullptr;
+            }))
+            s.PrepareDirectInstance(draw);
     // Empty scenes still have a defined storage contract for the sky and view.
     if (s.modelValues.empty()) {
         s.modelValues.emplace_back(1);
@@ -1035,7 +1155,6 @@ void WebSceneRenderer::Prepare(const RenderViewPlan &plan, WebRenderGraph &graph
     globals.viewOptions.x |= graph.RayViewFlags();
     globals.rasterJitterPixels = s.preparedJitter * glm::vec2(width, height) * 0.5f;
     s.Uniform(s.current->globals, globals);
-    s.PrepareLighting(view, graph, {visible, plan.draws});
     const auto &buffers = graph.Description().buffers;
     if (std::any_of(buffers.begin(), buffers.end(),
                     [](const auto &buffer) { return buffer.frameBuffer == GraphFrameBuffer::WorldSurfaces; })) {
@@ -1088,8 +1207,16 @@ void WebSceneRenderer::ReleaseView(uint64_t cameraId)
 {
     auto &s = *m_impl;
     if (const auto entry = s.views.find(cameraId); entry != s.views.end()) {
-        s.device->Release(entry->second.fullscreenGroup);
-        s.device->Release(entry->second.partitionGroup);
+        if (s.current == &entry->second) {
+            s.current = nullptr;
+            s.frame.reset();
+            s.view.reset();
+            s.depth.reset();
+            s.draws.clear();
+            s.orderedDraws.clear();
+        }
+        s.device->Release(entry->second.particleDefaultGroup);
+        s.device->Release(entry->second.particleMaskGroup);
         s.views.erase(entry);
     }
 }
@@ -1110,6 +1237,18 @@ std::shared_ptr<GraphEventViewSample> WebSceneRenderer::CaptureViewSample() cons
 void WebSceneRenderer::RecordPreparation(wgpu::CommandEncoder encoder)
 {
     auto &s = *m_impl;
+    if (s.current->visibility) {
+        for (const auto stage :
+             {SceneVisibilityStage::InitializeInstances, SceneVisibilityStage::Classify,
+              SceneVisibilityStage::PrepareDraws, SceneVisibilityStage::Scatter}) {
+            if (!s.current->visibility->HasWork(stage))
+                continue;
+            auto pass = encoder.BeginComputePass();
+            WebGpuComputeCommandContext context;
+            s.current->visibility->Record(stage, s.device->MakeComputeCommandEncoder(context, pass));
+            pass.End();
+        }
+    }
     if (!s.current->usesGrid)
         return;
     const auto &view = *s.view;
@@ -1124,25 +1263,29 @@ void WebSceneRenderer::RecordPreparation(wgpu::CommandEncoder encoder)
 }
 
 void WebSceneRenderer::Record(wgpu::RenderPassEncoder pass, const GraphCommandDesc &command,
-                              const MaterialPassPipelineDescriptor &pipeline)
+                              const MaterialPassPipelineDescriptor &pipeline, const rhi::TextureResource *sunShadowMask)
 {
     auto &s = *m_impl;
     const bool shadow = command.type == GraphCommandType::DrawShadowCasters;
+    const bool useVisibility = UsesUnorderedSceneMeshBatches(command);
+    const bool transparent = command.sortMode == "back_to_front";
     s.orderedDraws.clear();
     for (size_t index = 0; index < s.draws.size(); ++index) {
         const auto &draw = s.draws[index];
-        if (PassIncludesDraw(command, draw.source, draw.sky))
-            s.orderedDraws.push_back(index);
+        const bool indirect = useVisibility && draw.gpuVisibility;
+        if (indirect && !draw.visibilityHead)
+            continue;
+        const auto binding = SelectPassDraw(command, draw.source, draw.sky, indirect);
+        if (!binding.material)
+            continue;
+        if (transparent && draw.source.devicePose.value)
+            throw std::invalid_argument("Device poses require a device-side transparent sort");
+        const float depth = transparent ? SceneDrawViewDepth(draw.source, s.view->view) : 0.0f;
+        s.orderedDraws.push_back({index, depth, binding});
     }
-    if (command.sortMode == "back_to_front") {
-        const auto &view = *s.view;
-        for (const auto index : s.orderedDraws)
-            if (s.draws[index].source.devicePose.value)
-                throw std::invalid_argument("Device poses require a device-side transparent sort");
-        std::stable_sort(s.orderedDraws.begin(), s.orderedDraws.end(), [&](size_t a, size_t b) {
-            return (view.view * s.draws[a].source.worldMatrix[3]).z > (view.view * s.draws[b].source.worldMatrix[3]).z;
-        });
-    }
+    if (transparent)
+        SortSceneDrawsBackToFront(s.orderedDraws, &Impl::OrderedDraw::depth,
+                                  [&](const auto &entry) -> const DrawCall & { return s.draws[entry.index].source; });
     WebGpuGraphicsCommandContext context;
     const auto commands = s.device->MakeGraphicsCommandEncoder(context, pass);
     if (shadow) {
@@ -1152,13 +1295,18 @@ void WebSceneRenderer::Record(wgpu::RenderPassEncoder pass, const GraphCommandDe
             const auto &rect = light.atlas;
             pass.SetViewport(rect.x + rect.guard, rect.y + rect.guard, rect.InnerSize(), rect.InnerSize(), 0, 1);
             pass.SetScissorRect(rect.x + rect.guard, rect.y + rect.guard, rect.InnerSize(), rect.InnerSize());
-            for (const auto draw : s.orderedDraws)
-                if (s.draws[draw].source.layerMask & light.cullingMask)
-                    s.RecordDraw(commands, s.draws[draw], command, pipeline, index);
+            for (const auto &selected : s.orderedDraws) {
+                const auto &draw = s.draws[selected.index];
+                if (draw.source.layerMask & light.cullingMask)
+                    s.RecordDraw(commands, draw, command, selected.binding, pipeline, sunShadowMask, index);
+            }
         }
     } else {
-        for (const auto index : s.orderedDraws)
-            s.RecordDraw(commands, s.draws[index], command, pipeline);
+        for (const auto &selected : s.orderedDraws) {
+            const auto &draw = s.draws[selected.index];
+            s.RecordDraw(commands, draw, command, selected.binding, pipeline, sunShadowMask, UINT32_MAX,
+                         useVisibility && draw.gpuVisibility);
+        }
     }
 }
 
@@ -1172,13 +1320,23 @@ rhi::BindingLayoutHandle WebSceneRenderer::ViewLayout() const noexcept
     return m_impl->viewLayout;
 }
 
-ShaderViewBindings WebSceneRenderer::ParticleView(ShaderCompileTarget target) const noexcept
+ShaderViewBindings WebSceneRenderer::ParticleView(const rhi::TextureResource *sunShadowMask)
 {
-    const auto &s = *m_impl;
-    const auto &view = *s.current;
-    const bool partitioned = IsTransparentPartition(target);
-    return {partitioned ? s.partitionViewLayout : s.viewLayout,
-            partitioned ? view.partitionGroup : view.fullscreenGroup, view.globals->GetBuffer()};
+    auto &s = *m_impl;
+    auto &view = *s.current;
+    if (!sunShadowMask) {
+        if (!view.particleDefaultGroup.IsValid())
+            view.particleDefaultGroup = s.device->CreateBindGroup(view.particleViewDescription);
+        return {s.viewLayout, view.particleDefaultGroup, view.globals->GetBuffer()};
+    }
+    if (!view.particleMaskGroup.IsValid() || view.particleMaskView != sunShadowMask->GetView()) {
+        auto group = view.particleViewDescription;
+        group.textures[2].texture = sunShadowMask->GetView();
+        s.device->Release(view.particleMaskGroup);
+        view.particleMaskGroup = s.device->CreateBindGroup(group);
+        view.particleMaskView = sunShadowMask->GetView();
+    }
+    return {s.viewLayout, view.particleMaskGroup, view.globals->GetBuffer()};
 }
 
 FullscreenViewResources WebSceneRenderer::FullscreenView() const noexcept

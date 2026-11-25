@@ -10,6 +10,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,7 @@ struct WebGpuGraphicsCommandContext final
     wgpu::RenderPassEncoder pass;
     rhi::GraphicsPipelineHandle pipeline;
     std::array<rhi::BindGroupHandle, rhi::GraphicsPipelineDesc::MaxBindingLayouts> groups{};
+    std::array<std::optional<uint32_t>, rhi::GraphicsPipelineDesc::MaxBindingLayouts> groupOffsets{};
     wgpu::Buffer pushConstantBuffer;
     uint32_t pushConstantBytes = 0;
 };
@@ -87,6 +89,8 @@ class WebGpuRhiDevice final : public rhi::Device
     [[nodiscard]] rhi::SamplerHandle CreateSampler(const rhi::SamplerDesc &desc) override;
     [[nodiscard]] rhi::ShaderModuleHandle CreateShaderModule(const rhi::ShaderModuleDesc &desc) override;
     [[nodiscard]] rhi::BindingLayoutHandle CreateBindingLayout(const rhi::BindingLayoutDesc &desc) override;
+    [[nodiscard]] rhi::BindingLayoutHandle CreateBindingLayout(const rhi::BindingLayoutDesc &desc,
+                                                              std::optional<uint32_t> dynamicUniformBinding);
     [[nodiscard]] rhi::BindGroupHandle CreateBindGroup(const rhi::BindGroupDesc &desc) override;
     [[nodiscard]] rhi::GraphicsPipelineHandle CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc) override;
     [[nodiscard]] rhi::ComputePipelineHandle CreateComputePipeline(const rhi::ComputePipelineDesc &desc) override;
@@ -118,6 +122,7 @@ class WebGpuRhiDevice final : public rhi::Device
     /// Narrow bridge for browser-native render passes that consume buffers
     /// produced by backend-neutral compute systems.
     [[nodiscard]] wgpu::Buffer GetNativeBuffer(rhi::BufferHandle handle) const noexcept;
+    [[nodiscard]] wgpu::Texture GetNativeTexture(rhi::TextureHandle handle) const noexcept;
     [[nodiscard]] wgpu::TextureView GetNativeTextureView(rhi::TextureViewHandle handle) const noexcept;
     [[nodiscard]] wgpu::Sampler GetNativeSampler(rhi::SamplerHandle handle) const noexcept;
     [[nodiscard]] wgpu::Device NativeDevice() const noexcept
@@ -211,7 +216,8 @@ class WebGpuRhiDevice final : public rhi::Device
     [[nodiscard]] const Payload *Resolve(const std::vector<Slot<Payload>> &slots, HandleType handle) const noexcept;
 
     [[nodiscard]] wgpu::BindGroupLayout CreateNativeBindingLayout(const rhi::BindingLayoutDesc &desc,
-                                                                  bool includePushConstant);
+                                                                  bool includePushConstant,
+                                                                  std::optional<uint32_t> dynamicUniformBinding = {});
     [[nodiscard]] wgpu::BindGroup CreateNativeBindGroup(const rhi::BindGroupDesc *desc, wgpu::BindGroupLayout layout,
                                                         wgpu::Buffer pushConstantBuffer);
     [[nodiscard]] wgpu::Buffer CreatePushConstantBuffer(uint32_t byteSize, const void *data);
@@ -222,6 +228,9 @@ class WebGpuRhiDevice final : public rhi::Device
     static void BindPipeline(void *context, rhi::GraphicsPipelineHandle pipeline);
     static void BindGroup(void *context, rhi::GraphicsPipelineHandle pipeline, uint32_t setIndex,
                           rhi::BindGroupHandle group);
+    static void BindGroupDynamic(void *context, rhi::GraphicsPipelineHandle pipeline, uint32_t setIndex,
+                                 rhi::BindGroupHandle group, uint32_t offset);
+    static void SetScissor(void *context, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
     static void PushConstants(void *context, rhi::GraphicsPipelineHandle pipeline, rhi::ShaderStage stages,
                               uint32_t byteSize, const void *data);
     static void Draw(void *context, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,

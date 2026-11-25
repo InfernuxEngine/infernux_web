@@ -37,7 +37,6 @@ _screen_ui_texture_cache: Any = None
 _screen_ui_event_processor: Any = None
 _mouse_event_dispatcher: Any = None
 _input_scene_token: tuple[int, int] | None = None
-_screen_ui_snapshot_diagnostic: tuple[Any, ...] | None = None
 _web_splash: Any = None
 _runtime_api_installed = False
 _player_root = "/infernux/player"
@@ -848,10 +847,11 @@ def infernux_web_ready(details: dict[str, Any]) -> None:
 
 def infernux_web_create_render_pipeline():
     """Use the same authored pipeline callback as the desktop Player."""
+    from infernux.engine.runtime_screen_ui_pipeline import RuntimeScreenUIRenderPipeline
     from infernux.renderstack._native_pipeline import NativeRenderPipeline
     from infernux.renderstack.render_stack_pipeline import RenderStackPipeline
 
-    return NativeRenderPipeline(RenderStackPipeline())
+    return RuntimeScreenUIRenderPipeline(_WebRuntimeUISubmission(), NativeRenderPipeline(RenderStackPipeline()))
 
 
 def infernux_web_activate(audio_ready: bool) -> bool:
@@ -959,15 +959,6 @@ class _WebScreenUIRenderer:
     def begin_frame(self, width: int, height: int) -> None:
         self._host.screen_ui_begin_frame(width, height)
 
-    def begin_frame_cached(
-        self, width: int, height: int, content_revision: int
-    ) -> bool:
-        return bool(
-            self._host.screen_ui_begin_frame_cached(
-                width, height, content_revision & ((1 << 64) - 1)
-            )
-        )
-
     def add_filled_rect(
         self, ui_list: int, min_x: float, min_y: float, max_x: float, max_y: float,
         r: float = 1.0, g: float = 1.0, b: float = 1.0, a: float = 1.0, rounding: float = 0.0,
@@ -1037,124 +1028,132 @@ class _WebScreenUITextureCache:
         self._host = host
         self._textures: dict[str, int] = {}
         self._pending: set[str] = set()
-        self._failed: set[str] = set()
-        self.generation = 0
+        self._checked: set[str] = set()
 
     @property
     def has_pending(self) -> bool:
         return bool(self._pending)
 
+    @property
+    def guids(self) -> tuple[str, ...]:
+        return tuple(self._textures)
+
     def get(self, source: Any) -> int:
         guid = str(getattr(source, "guid", source) or "").strip()
-        if not guid or guid in self._failed:
+        if not guid:
             return 0
-        ready = self._textures.get(guid)
-        if ready:
-            return ready
-        return self._update(guid)
+        if guid not in self._checked:
+            self._checked.add(guid)
+            resolved = int(self._host.screen_ui_resolve_texture(guid))
+            if resolved == 0:
+                self._pending.add(guid)
+            self._textures[guid] = max(0, resolved)
+        return self._textures[guid]
 
-    def _update(self, guid: str) -> int:
-        resolved = int(self._host.screen_ui_resolve_texture(guid))
-        if resolved > 0:
-            if self._textures.get(guid) != resolved:
-                self.generation += 1
-            self._textures[guid] = resolved
-            self._pending.discard(guid)
-            self._failed.discard(guid)
-            return resolved
-        if self._textures.pop(guid, None) is not None:
-            self.generation += 1
-        if resolved < 0:
-            self._failed.add(guid)
-            self._pending.discard(guid)
-        else:
-            self._pending.add(guid)
-            self._failed.discard(guid)
-        return 0
-
-    def poll(self) -> None:
-        for guid in (*self._textures, *self._pending, *self._failed):
-            self._update(guid)
+    def begin_capture(self) -> None:
+        self._textures.clear()
+        self._checked.clear()
+        self._pending.clear()
 
 
-def _submit_screen_ui() -> None:
-    if (
-        _player_scene_manager is None
-        or _screen_ui_renderer is None
-        or _screen_ui_texture_cache is None
-    ):
-        return
+class _WebUICommands:
+    def __init__(self):
+        from infernux.ui.ui_render_dispatch import _UICommandDependencies
 
-    from infernux.engine.runtime_screen_ui import (
-        RuntimeScreenUISubmission, _collect_world_ui_elements,
-    )
-    from infernux.engine.ui.runtime_canvas_snapshot import (
-        collect_sorted_runtime_canvas_snapshot,
-    )
-    from infernux.ui.enums import RenderMode
-    from infernux.ui.ui_render_dispatch import runtime_ui_revision
-    from infernux.ui.ui_canvas_utils import runtime_ui_scenes
+        self.dependencies = _UICommandDependencies()
+        self.signature = None
+        self.commands = None
+        self.textures = ()
 
-    scene = _player_scene_manager.get_active_scene()
-    scenes = runtime_ui_scenes(_player_scene_manager)
-    canvases = tuple(collect_sorted_runtime_canvas_snapshot(*scenes))
-    world_elements = _collect_world_ui_elements(*scenes)
-    global _screen_ui_snapshot_diagnostic
-    snapshot_diagnostic = (
-        id(scene), int(getattr(scene, "world_id", 0)),
-        int(getattr(scene, "structure_version", 0)),
-        len(world_elements),
-        sum(
-            1 for element in world_elements
-            if element.enabled
-            and element.game_object is not None
-            and element.game_object.active_in_hierarchy
-        ),
-        len(canvases),
-    )
-    if snapshot_diagnostic != _screen_ui_snapshot_diagnostic:
-        print(
-            "INFERNUX_WEB_UI_SNAPSHOT "
-            f"world={len(world_elements)} eligible={snapshot_diagnostic[3]} "
-            f"canvases={len(canvases)} "
-            f"scene={getattr(scene, 'name', '')!r}"
-        )
-        _screen_ui_snapshot_diagnostic = snapshot_diagnostic
-    RuntimeScreenUISubmission.prepare_text_layouts(
-        world_elements, canvases, _screen_ui_renderer,
-        _screen_width, _screen_height,
-    )
-    _screen_ui_texture_cache.poll()
-    revision = runtime_ui_revision(
-        scene,
-        canvases,
-        _screen_width,
-        _screen_height,
-        _screen_ui_texture_cache.generation,
-        world_elements,
-        None, scenes,
-    )
-    if not _screen_ui_texture_cache.has_pending and _screen_ui_renderer.begin_frame_cached(
-        _screen_width, _screen_height, revision
-    ):
-        return
-    if _screen_ui_texture_cache.has_pending:
-        _screen_ui_renderer.begin_frame(_screen_width, _screen_height)
-    for element in world_elements:
-        RuntimeScreenUISubmission._submit_world_element(
-            element, _screen_ui_renderer, _screen_ui_texture_cache.get,
-            _WebScreenUIList,
-        )
-    for canvas in canvases:
-        RuntimeScreenUISubmission._submit_canvas(
-            canvas,
-            _screen_ui_renderer,
-            _screen_ui_texture_cache.get,
-            _screen_width,
-            _screen_height,
-            _WebScreenUIList,
-            RenderMode,
-        )
+
+class _WebRuntimeUISubmission:
+    """Collect the Web draw commands inside the shared World/view callback."""
+
+    def __init__(self):
+        from infernux.ui.ui_command_packets import UIFrameViewCache
+
+        self._views = UIFrameViewCache(_WebUICommands)
+        self._submitted = None
+
+    def retire_world(self, world):
+        self._views.retire_world(world)
+
+    def collect_presentation_pose_objects(self):
+        from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
+
+        return RuntimeScreenUISubmission.collect_presentation_pose_objects()
+
+    def submit(self, *, world_id, target_size, camera_size, world_only=False, include_world=True,
+               capture_key=None, completed_view=None, **_capture):
+        from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission, _collect_world_ui_elements
+        from infernux.engine.ui.runtime_canvas_snapshot import collect_sorted_runtime_canvas_snapshot
+        from infernux.ui.enums import RenderMode
+        from infernux.ui.ui_canvas_utils import runtime_ui_scenes
+        from infernux.ui.ui_render_dispatch import _can_retain_runtime_commands, _runtime_ui_signature
+
+        if int(_player_scene_manager._current_runtime_world_id) != int(world_id):
+            raise RuntimeError("UI capture is outside its owning World execution scope")
+        scenes = runtime_ui_scenes(_player_scene_manager)
+        worlds = _collect_world_ui_elements(*scenes) if include_world else ()
+        canvases = () if world_only else collect_sorted_runtime_canvas_snapshot(*scenes)
+        renderer = _screen_ui_renderer
+        texture_cache = _screen_ui_texture_cache
+        texture_cache.begin_capture()
+        entry = None
+        if capture_key is not None:
+            world, epoch, frame, _, camera = capture_key
+            entry = self._views.get(world, epoch, frame, camera)
+        elif completed_view is not None:
+            view = completed_view
+            entry = self._views.get(world_id, view.simulation_epoch, view.world_frame, view.camera_id)
+        self._submitted = None
+        if entry is not None:
+            for guid in entry.textures:
+                texture_cache.get(guid)
+
+        def signature():
+            return camera_size, _runtime_ui_signature(
+                None, canvases, *target_size, renderer._host.screen_ui_texture_revision(), worlds,
+                None, scenes, entry.dependencies,
+            )
+
+        if entry is not None and entry.commands is not None and entry.signature == signature():
+            self._submitted = entry
+            return
+
+        # Only the textures selected by the new recording can delay its publication.
+        texture_cache.begin_capture()
+        RuntimeScreenUISubmission.prepare_text_layouts(worlds, (), renderer, *target_size)
+        for canvas in canvases:
+            extent = RuntimeScreenUISubmission._canvas_size(canvas, target_size, camera_size)
+            RuntimeScreenUISubmission.prepare_text_layouts((), (canvas,), renderer, *extent)
+        renderer.begin_frame(*target_size)
+        for element in worlds:
+            RuntimeScreenUISubmission._submit_world_element(element, renderer, texture_cache.get, _WebScreenUIList)
+        for canvas in canvases:
+            extent = RuntimeScreenUISubmission._canvas_size(canvas, target_size, camera_size)
+            RuntimeScreenUISubmission._submit_canvas(
+                canvas, renderer, texture_cache.get, *extent, _WebScreenUIList, RenderMode,
+            )
+        if entry is not None:
+            entry.commands = None
+            entry.textures = ()
+            entry.signature = signature()
+            if all(_can_retain_runtime_commands(element) for element in entry.dependencies.elements):
+                entry.textures = texture_cache.guids
+                self._submitted = entry
+
+    def capture_completed(self, context) -> bool:
+        if context._has_screen_ui_snapshot:
+            return True
+        entry, self._submitted = self._submitted, None
+        if _screen_ui_texture_cache.has_pending:
+            return False
+        retained = entry.commands if entry is not None else None
+        commands = _screen_ui_renderer._host.screen_ui_capture_completed(context, retained)
+        if entry is not None:
+            entry.commands = commands
+        return commands is not None
 
 
 def _process_screen_ui_events(delta_time: float) -> None:
@@ -1276,7 +1275,7 @@ def _complete_pending_audio_activation() -> None:
 
 
 def infernux_web_tick(delta_time: float) -> bool | None:
-    """Advance the Python side once per browser animation frame."""
+    """Service the Python Player on the engine clock."""
 
     global _frame_count, _web_splash
     if _player_session is None:
@@ -1309,7 +1308,6 @@ def infernux_web_tick(delta_time: float) -> bool | None:
     from infernux.engine.runtime_event_queue import drain
 
     drain()
-    _submit_screen_ui()
     _frame_count += 1
     if _frame_count == 1:
         print("INFERNUX_WEB_STARTUP_WARMUP_READY")

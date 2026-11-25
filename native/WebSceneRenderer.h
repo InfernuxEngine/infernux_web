@@ -16,6 +16,7 @@
 namespace infernux
 {
 class Camera;
+struct RenderWorldPublication;
 }
 namespace infernux::web
 {
@@ -39,11 +40,11 @@ class WebSceneRenderer final
     std::optional<raytracing::RayLitTexture>
     ResolveRayLitTexture(const InxMaterial &material, const RendererParameterBlock *parameters, std::string_view name);
     void StageFrame(const EngineGlobalsUBO &frame);
-    std::shared_ptr<const RenderViewPlan> Capture(uint32_t width, uint32_t height, Camera &camera,
-                                                  RenderPipelineCallback &pipeline,
-                                                  const FullscreenPipelineCache &programs);
+    void ConfigureCamera(Camera &camera);
+    bool CaptureViews(RenderWorldPublication &publication, const RenderWorldPublication *previous,
+                      RenderPipelineCallback &pipeline, const FullscreenPipelineCache &programs);
     [[nodiscard]] std::vector<MaterialTextureRead> CollectMaterialTextureReads(const RenderViewPlan &plan,
-                                                                               const WebRenderGraph &graph) const;
+                                                                               const RenderGraphDescription &graph) const;
     void Prepare(const RenderViewPlan &plan, WebRenderGraph &graph);
     void AcceptView();
     void ReleaseView(uint64_t cameraId);
@@ -51,16 +52,17 @@ class WebSceneRenderer final
     [[nodiscard]] std::shared_ptr<GraphEventViewSample> CaptureViewSample() const;
     void RecordPreparation(wgpu::CommandEncoder encoder);
     void Record(wgpu::RenderPassEncoder pass, const GraphCommandDesc &command,
-                const MaterialPassPipelineDescriptor &pipeline);
+                const MaterialPassPipelineDescriptor &pipeline, const rhi::TextureResource *sunShadowMask);
     [[nodiscard]] const RenderViewData &View() const noexcept;
     [[nodiscard]] rhi::BindingLayoutHandle ViewLayout() const noexcept;
-    [[nodiscard]] ShaderViewBindings ParticleView(ShaderCompileTarget target) const noexcept;
+    [[nodiscard]] ShaderViewBindings ParticleView(const rhi::TextureResource *sunShadowMask);
     [[nodiscard]] FullscreenViewResources FullscreenView() const noexcept;
     [[nodiscard]] wgpu::TextureView GetDepthView() const noexcept;
     void SetSkyEnabledForDiagnostics(bool enabled) noexcept;
     void SetShadowsEnabledForDiagnostics(bool enabled) noexcept;
 
   private:
+    void PrepareMaterial(InxMaterial &material);
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };

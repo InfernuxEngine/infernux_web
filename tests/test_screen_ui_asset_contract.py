@@ -31,19 +31,24 @@ def test_screen_and_world_ui_bind_groups_include_material_sampler_identity() -> 
     sampler = renderer.split("WebScreenUIRenderer::ResolveMaterialSampler", 1)[1].split(
         "ImDrawList *WebScreenUIRenderer::DrawList", 1
     )[0]
+    capture = renderer.split("WebScreenUIRenderer::CaptureCommands", 1)[1].split(
+        "bool WebScreenUIRenderer::Render(", 1
+    )[0]
     screen = renderer.split("bool WebScreenUIRenderer::Render(", 1)[1].split(
         "bool WebScreenUIRenderer::RenderWorld(", 1
     )[0]
     world = renderer.split("bool WebScreenUIRenderer::RenderWorld(", 1)[1]
 
-    assert 'material->GetTextureSampler("texSampler")' in sampler
+    assert 'material->GetTextureSampler("albedo_map")' in sampler
     assert "key.push_back(':')" in sampler
-    assert "m_materialSamplers.emplace(key, sampler)" in sampler
+    assert "m_materialSamplers.emplace(key, std::move(publication))" in sampler
+    assert "ResolveMaterialSampler(binding, id)" in capture
+    assert "textures.find(key)" in capture
+    assert "textures.emplace(key," in capture
+    assert "snapshot->textures.push_back(override->second)" in capture
     for draw_path in (screen, world):
-        assert "std::unordered_map<std::string, wgpu::BindGroup> textureGroups" in draw_path
-        assert "ResolveMaterialSampler(" in draw_path
-        assert "textureGroups.find(samplerKey)" in draw_path
-        assert "textureGroups.emplace(samplerKey," in draw_path
+        assert "pass.SetBindGroup(3, captured.texture)" in draw_path
+        assert "ResolveMaterialSampler(" not in draw_path
     assert "m_data.filterMode = texture->GetFilterMode()" in loader
     assert "m_data.wrapMode = texture->GetWrapMode()" in loader
     assert "m_data.anisoLevel = texture->GetAnisoLevel()" in loader
@@ -53,21 +58,11 @@ def test_screen_and_world_ui_bind_groups_include_material_sampler_identity() -> 
 def test_python_texture_cache_extracts_asset_reference_guid() -> None:
     source = (ROOT / "native/bootstrap.py").read_text(encoding="utf-8")
     texture_cache = source.split("class _WebScreenUITextureCache", 1)[1].split(
-        "def _submit_screen_ui", 1
+        "class _WebRuntimeUISubmission", 1
     )[0]
 
     assert 'getattr(source, "guid", source)' in texture_cache
     assert "screen_ui_resolve_texture(guid)" in texture_cache
-
-
-def test_render_effect_recursion_identity_is_guid_only() -> None:
-    source = (ROOT / "native/bootstrap.py").read_text(encoding="utf-8")
-    function = source.split("def _iter_web_render_effects", 1)[1].split(
-        "def _web_render_effect_path", 1
-    )[0]
-
-    assert "identity = guid.casefold()" in function
-    assert "os.path.abspath(path)" not in function
 
 
 def test_python_texture_cache_submits_only_the_reference_guid(monkeypatch) -> None:

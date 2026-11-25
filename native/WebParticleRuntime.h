@@ -45,6 +45,7 @@ class WebParticleRuntime final
     [[nodiscard]] uint64_t ArtifactRevision(uint64_t emitterId) const noexcept;
     [[nodiscard]] bool StateWasPreserved(uint64_t emitterId) const noexcept;
 
+    [[nodiscard]] bool HasPendingCompute() const noexcept;
     [[nodiscard]] bool RecordCompute(wgpu::CommandEncoder encoder);
     void NotifySubmission() noexcept;
     [[nodiscard]] bool RequiresSceneDepth(uint32_t cameraMask, int32_t queueMin, int32_t queueMax) const noexcept;

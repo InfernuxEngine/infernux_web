@@ -5,11 +5,11 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <core/types/ShaderBuildStatistics.h>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
-#include <string_view>
 #include <utility>
 
 namespace infernux::web
@@ -316,7 +316,8 @@ const rhi::GraphicsCommandEncoder::Dispatch WebGpuRhiDevice::s_graphicsDispatch 
     &WebGpuRhiDevice::PushConstants,       &WebGpuRhiDevice::Draw,
     &WebGpuRhiDevice::DrawIndirect,        &WebGpuRhiDevice::BindVertexBuffer,
     &WebGpuRhiDevice::BindIndexBuffer,     &WebGpuRhiDevice::DrawIndexed,
-    &WebGpuRhiDevice::DrawIndexedIndirect,
+    &WebGpuRhiDevice::DrawIndexedIndirect, &WebGpuRhiDevice::BindGroupDynamic,
+    &WebGpuRhiDevice::SetScissor,
 };
 
 const rhi::ComputeCommandEncoder::DispatchTable WebGpuRhiDevice::s_computeDispatch = {
@@ -669,21 +670,8 @@ rhi::ShaderModuleHandle WebGpuRhiDevice::CreateShaderModule(const rhi::ShaderMod
         SetError("WebGPU shader modules require cooked WGSL");
         return {};
     }
-    std::string normalizedSource(static_cast<const char *>(desc.code), desc.byteSize);
-    if (desc.widenReadOnlyStorage) {
-        // Particle compute layouts intentionally grant write access even for
-        // read-only inputs. Fullscreen graphics inputs leave this disabled so
-        // their WGSL and read-only WebGPU layout describe the same access.
-        constexpr std::string_view readOnlyStorage = "var<storage, read>";
-        constexpr std::string_view readWriteStorage = "var<storage, read_write>";
-        size_t storageCursor = 0;
-        while ((storageCursor = normalizedSource.find(readOnlyStorage, storageCursor)) != std::string::npos) {
-            normalizedSource.replace(storageCursor, readOnlyStorage.size(), readWriteStorage);
-            storageCursor += readWriteStorage.size();
-        }
-    }
     wgpu::ShaderSourceWGSL source;
-    source.code = wgpu::StringView(normalizedSource.data(), normalizedSource.size());
+    source.code = wgpu::StringView(static_cast<const char *>(desc.code), desc.byteSize);
     wgpu::ShaderModuleDescriptor native;
     native.nextInChain = &source;
     auto module = m_device.CreateShaderModule(&native);
@@ -695,7 +683,8 @@ rhi::ShaderModuleHandle WebGpuRhiDevice::CreateShaderModule(const rhi::ShaderMod
 }
 
 wgpu::BindGroupLayout WebGpuRhiDevice::CreateNativeBindingLayout(const rhi::BindingLayoutDesc &desc,
-                                                                 bool includePushConstant)
+                                                               bool includePushConstant,
+                                                               std::optional<uint32_t> dynamicUniformBinding)
 {
     constexpr std::array sampleTypes{wgpu::TextureSampleType::Float, wgpu::TextureSampleType::UnfilterableFloat,
                                      wgpu::TextureSampleType::Sint, wgpu::TextureSampleType::Uint};
@@ -707,7 +696,10 @@ wgpu::BindGroupLayout WebGpuRhiDevice::CreateNativeBindingLayout(const rhi::Bind
     entries.reserve(desc.entryCount * 2 + (includePushConstant ? 1 : 0));
     for (uint32_t index = 0; index < desc.entryCount; ++index) {
         const auto &source = desc.entries[index];
-        if (source.count != 1 || source.binding >= WebSamplerBindingBase) {
+        const bool dynamicRoot = dynamicUniformBinding == WebPushConstantBinding &&
+                                 source.binding == WebPushConstantBinding &&
+                                 source.type == rhi::BindingType::UniformBuffer;
+        if (source.count != 1 || (source.binding >= WebSamplerBindingBase && !dynamicRoot)) {
             SetError("WebGPU binding arrays and reserved bindings are not supported by this ABI");
             return {};
         }
@@ -718,6 +710,7 @@ wgpu::BindGroupLayout WebGpuRhiDevice::CreateNativeBindingLayout(const rhi::Bind
         case rhi::BindingType::UniformBuffer:
             entry.buffer.type = wgpu::BufferBindingType::Uniform;
             entry.buffer.minBindingSize = source.minBufferBindingSize;
+            entry.buffer.hasDynamicOffset = dynamicRoot;
             break;
         case rhi::BindingType::StorageBuffer:
             entry.buffer.type =
@@ -770,6 +763,12 @@ wgpu::BindGroupLayout WebGpuRhiDevice::CreateNativeBindingLayout(const rhi::Bind
 
 rhi::BindingLayoutHandle WebGpuRhiDevice::CreateBindingLayout(const rhi::BindingLayoutDesc &desc)
 {
+    return CreateBindingLayout(desc, std::nullopt);
+}
+
+rhi::BindingLayoutHandle WebGpuRhiDevice::CreateBindingLayout(const rhi::BindingLayoutDesc &desc,
+                                                            std::optional<uint32_t> dynamicUniformBinding)
+{
     if (desc.entryCount > desc.entries.size()) {
         SetError("WebGPU binding layout has too many entries");
         return {};
@@ -777,7 +776,7 @@ rhi::BindingLayoutHandle WebGpuRhiDevice::CreateBindingLayout(const rhi::Binding
     // Program preparation supplies the actual reflected layout. The backend
     // owns its immutable native object; it never reconstructs shader semantics
     // by scanning target text or recreates this layout on every draw.
-    auto layout = CreateNativeBindingLayout(desc, false);
+    auto layout = CreateNativeBindingLayout(desc, false, dynamicUniformBinding);
     if (!layout)
         return {};
     return Register<rhi::BindingLayoutHandle>(m_bindingLayouts, m_freeBindingLayout, {std::move(layout), desc});
@@ -998,7 +997,9 @@ rhi::GraphicsPipelineHandle WebGpuRhiDevice::CreateGraphicsPipeline(const rhi::G
     native.multisample.count = static_cast<uint32_t>(desc.samples);
     if (desc.renderingSignature.depthFormat != rhi::PixelFormat::Undefined)
         native.depthStencil = &depthState;
-    payload.pipeline = m_device.CreateRenderPipeline(&native);
+    RecordGraphicsPipelineCreationAttempt();
+    payload.pipeline = MeasureShaderBuild(ShaderBuildPhase::GraphicsPipeline,
+                                          [&] { return m_device.CreateRenderPipeline(&native); });
     if (!payload.pipeline) {
         SetError("WebGPU failed to create graphics pipeline");
         return {};
@@ -1041,7 +1042,9 @@ rhi::ComputePipelineHandle WebGpuRhiDevice::CreateComputePipeline(const rhi::Com
     native.layout = m_device.CreatePipelineLayout(&layoutDesc);
     native.compute.module = shader->module;
     native.compute.entryPoint = desc.entryPoint;
-    payload.pipeline = m_device.CreateComputePipeline(&native);
+    RecordComputePipelineCreationAttempt();
+    payload.pipeline = MeasureShaderBuild(ShaderBuildPhase::ComputePipeline,
+                                          [&] { return m_device.CreateComputePipeline(&native); });
     if (!payload.pipeline) {
         SetError("WebGPU failed to create compute pipeline");
         return {};
@@ -1196,6 +1199,12 @@ wgpu::Buffer WebGpuRhiDevice::GetNativeBuffer(rhi::BufferHandle handle) const no
     return payload ? payload->buffer : wgpu::Buffer{};
 }
 
+wgpu::Texture WebGpuRhiDevice::GetNativeTexture(rhi::TextureHandle handle) const noexcept
+{
+    const auto *payload = Resolve(m_textures, handle);
+    return payload ? payload->texture : wgpu::Texture{};
+}
+
 wgpu::TextureView WebGpuRhiDevice::GetNativeTextureView(rhi::TextureViewHandle handle) const noexcept
 {
     const auto *payload = Resolve(m_textureViews, handle);
@@ -1234,7 +1243,8 @@ void WebGpuRhiDevice::BindGraphicsGroup(WebGpuGraphicsCommandContext &context, u
         if (native)
             context.pass.SetBindGroup(setIndex, native);
     } else if (group) {
-        context.pass.SetBindGroup(setIndex, group->group);
+        const auto &offset = context.groupOffsets[setIndex];
+        context.pass.SetBindGroup(setIndex, group->group, offset ? 1u : 0u, offset ? &*offset : nullptr);
     }
 }
 
@@ -1259,6 +1269,8 @@ void WebGpuRhiDevice::BindComputeGroup(WebGpuComputeCommandContext &context, uin
 void WebGpuRhiDevice::BindPipeline(void *raw, rhi::GraphicsPipelineHandle pipeline)
 {
     auto &context = *static_cast<WebGpuGraphicsCommandContext *>(raw);
+    if (context.pipeline == pipeline)
+        return;
     const auto *payload = context.device->Resolve(context.device->m_graphicsPipelines, pipeline);
     if (!payload)
         return;
@@ -1275,8 +1287,29 @@ void WebGpuRhiDevice::BindGroup(void *raw, rhi::GraphicsPipelineHandle pipeline,
     auto &context = *static_cast<WebGpuGraphicsCommandContext *>(raw);
     if (pipeline != context.pipeline || setIndex >= context.groups.size())
         return;
+    if (context.groups[setIndex] == group && !context.groupOffsets[setIndex])
+        return;
     context.groups[setIndex] = group;
+    context.groupOffsets[setIndex].reset();
     context.device->BindGraphicsGroup(context, setIndex);
+}
+
+void WebGpuRhiDevice::BindGroupDynamic(void *raw, rhi::GraphicsPipelineHandle pipeline, uint32_t setIndex,
+                                       rhi::BindGroupHandle group, uint32_t offset)
+{
+    auto &context = *static_cast<WebGpuGraphicsCommandContext *>(raw);
+    if (pipeline != context.pipeline || setIndex >= context.groups.size())
+        return;
+    if (context.groups[setIndex] == group && context.groupOffsets[setIndex] == offset)
+        return;
+    context.groups[setIndex] = group;
+    context.groupOffsets[setIndex] = offset;
+    context.device->BindGraphicsGroup(context, setIndex);
+}
+
+void WebGpuRhiDevice::SetScissor(void *raw, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+    static_cast<WebGpuGraphicsCommandContext *>(raw)->pass.SetScissorRect(x, y, width, height);
 }
 
 void WebGpuRhiDevice::PushConstants(void *raw, rhi::GraphicsPipelineHandle pipeline, rhi::ShaderStage,

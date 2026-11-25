@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <function/renderer/MaterialPassPipeline.h>
+#include <function/renderer/RenderGraphFullscreen.h>
 #include <function/renderer/RenderGraphSchedule.h>
 #include <function/renderer/RenderGraphTemporalHistory.h>
 #include <function/renderer/RenderGraphTransfer.h>
@@ -12,7 +13,6 @@
 #include <function/renderer/raytracing/RayHistoryWorldState.h>
 #include <function/renderer/raytracing/RayWorldGeometry.h>
 #include <function/renderer/raytracing/RayWorldMaterials.h>
-#include <function/renderer/raytracing/RayWorldTailCache.h>
 #include <function/renderer/rhi/CameraViewportTarget.h>
 #include <function/renderer/rhi/RenderViewContext.h>
 #include <function/renderer/rhi/RhiBuffer.h>
@@ -20,6 +20,7 @@
 #include <function/renderer/rhi/RhiComputeKernel.h>
 #include <function/renderer/rhi/RhiRenderTexture.h>
 #include <function/renderer/shader/BuiltinSceneProgram.h>
+#include <function/renderer/shader/ShaderViewBindings.h>
 #include <function/resources/ShaderAsset/SlangCompiler.h>
 #include <stdexcept>
 #include <unordered_map>
@@ -33,7 +34,13 @@ struct WebRenderGraph::Impl
         FullscreenPipelineEntry pipeline;
         FullscreenParameters parameters;
         std::vector<FullscreenResourceInput> inputs;
-        std::vector<std::pair<uint32_t, GraphFrameBuffer>> frameBufferInputs;
+        struct FrameBufferInput
+        {
+            uint32_t index;
+            const GraphBufferDesc *buffer;
+            FullscreenBufferLayout layout;
+        };
+        std::vector<FrameBufferInput> frameBufferInputs;
         std::vector<std::pair<uint32_t, raytracing::RayTexturePageClass>> worldRayPageInputs;
         struct HistoryInput
         {
@@ -51,18 +58,26 @@ struct WebRenderGraph::Impl
         rhi::RasterPassDescription raster;
         MaterialPassPipelineDescriptor material;
         WebGpuRasterPass native;
+        std::optional<GraphTransferPlan> transfer;
         std::vector<Fullscreen> fullscreen;
         std::vector<std::string> resolvedInputs;
         std::vector<std::string> resolves;
         std::vector<std::pair<int, std::string>> historyColors;
         std::string historyResolve;
         Texture particleDepth;
+        std::string sunShadowMask;
+    };
+    struct Step
+    {
+        uint32_t pass;
+        uint32_t dispatch = UINT32_MAX;
     };
 
     WebGpuRhiDevice &device;
     rhi::ComputeHost *computeHost;
     FullscreenRenderer fullscreen;
     std::shared_ptr<const RenderGraphDescription> graph;
+    std::vector<MaterialTextureRead> materialReads;
     std::unordered_map<std::string, Texture> textures;
     std::unordered_map<std::string, Texture> resolved;
     ViewAttachments viewAttachments;
@@ -82,6 +97,7 @@ struct WebRenderGraph::Impl
     std::unordered_map<std::string, std::shared_ptr<rhi::BufferResource>> transientBuffers;
     std::vector<Pass> passes;
     std::vector<uint32_t> order;
+    std::vector<Step> execution;
     std::unordered_map<std::string, WebGpuRasterPass> colorResolves;
     std::vector<std::string> finalResolves;
     std::shared_ptr<const SceneDepthResolveProgram> depthProgram;
@@ -140,14 +156,11 @@ struct WebRenderGraph::Impl
 
     Texture SampledTexture(const std::string &name, bool rawSamples, const rhi::RenderViewContext &view)
     {
-        const auto &source = *std::find_if(graph->textures.begin(), graph->textures.end(),
-                                           [&](const auto &texture) { return texture.name == name; });
-        if (rawSamples || source.EffectiveSamples(samples) == 1)
+        const auto &source = TextureDescription(name);
+        if (!source.NeedsSampleResolve(samples, rawSamples, source.EffectiveFormat(view)))
             return textures.at(name);
         auto &texture = resolved[name];
         if (!texture) {
-            if (rhi::IsIntegerFormat(source.EffectiveFormat(view)))
-                throw std::invalid_argument("Integer multisample inputs must declare Texture2DMS: " + name);
             auto single = source;
             single.samples = 1;
             if (source.IsDepth()) {
@@ -239,17 +252,11 @@ struct WebRenderGraph::Impl
         workStorage->Publish();
         bufferWrites = FindGraphBufferWrites(*graph);
         transientBuffers.clear();
-        for (const auto &buffer : graph->buffers) {
-            if (buffer.HasFrameBuffer() || workStorage->buffers.count(buffer.name))
-                continue;
-            rhi::BufferDesc desc;
-            desc.byteSize = buffer.byteSize;
-            desc.usage = static_cast<rhi::BufferUsageFlags>(buffer.usage);
-            auto handle = device.CreateBuffer(desc);
-            if (!handle.IsValid())
-                throw std::runtime_error("Could not allocate graph buffer: " + buffer.name);
-            transientBuffers.emplace(buffer.name, std::make_shared<rhi::BufferResource>(device, handle, desc.byteSize));
-        }
+    }
+
+    bool IsTransientBuffer(const GraphBufferDesc &buffer) const
+    {
+        return !buffer.HasFrameBuffer() && !workStorage->buffers.count(buffer.name);
     }
 
     const GraphPassDesc &EffectivePass(size_t index) const
@@ -279,15 +286,18 @@ struct WebRenderGraph::Impl
             return ids.emplace(handle, newResource()).first->second;
         };
         for (const auto &texture : graph->textures) {
-            const auto id = texture.IsWorldRayPage() ? newResource()
-                                                     : resourceId(imageIds, textures.at(texture.name)->GetTexture());
+            const auto imported = textures.find(texture.name);
+            const auto id = imported == textures.end() ? newResource()
+                                                       : resourceId(imageIds, imported->second->GetTexture());
             resources.emplace(texture.name, id);
             if (texture.role == GraphTextureRole::Persistent || texture.role == GraphTextureRole::TemporalWrite ||
                 texture.IsViewAttachment())
                 exports.insert(id);
         }
         for (const auto &buffer : graph->buffers) {
-            const auto id = buffer.HasFrameBuffer() ? newResource() : resourceId(bufferIds, GetBuffer(buffer.name));
+            const auto id = buffer.HasFrameBuffer() || IsTransientBuffer(buffer)
+                                ? newResource()
+                                : resourceId(bufferIds, GetBuffer(buffer.name));
             resources.emplace(buffer.name, id);
             if (buffer.exportLayout)
                 exports.insert(id);
@@ -296,8 +306,15 @@ struct WebRenderGraph::Impl
                 inputs.emplace(buffer.name, &storage);
         }
 
-        std::vector<GraphSchedulePass> declarations(graph->passes.size());
-        std::vector<std::vector<const GraphBufferDesc *>> inputReads(graph->passes.size());
+        std::vector<GraphSchedulePass> declarations;
+        std::vector<Step> steps;
+        std::unordered_map<std::string_view, std::vector<uint32_t>> materialDependencies;
+        for (const auto &read : materialReads) {
+            const auto resource = imageIds.find(read.generation->color->GetTexture());
+            if (resource != imageIds.end())
+                materialDependencies[read.passName].push_back(resource->second);
+        }
+        std::vector<std::vector<const GraphBufferDesc *>> inputReads;
         liveBufferInputs.clear();
         const auto addInput = [&](const std::string &name, auto &reads) {
             if (const auto found = inputs.find(name); found != inputs.end())
@@ -306,59 +323,75 @@ struct WebRenderGraph::Impl
         for (const auto &buffer : graph->buffers)
             if (buffer.exportLayout)
                 addInput(buffer.name, liveBufferInputs);
-        for (size_t index = 0; index < graph->passes.size(); ++index) {
+        auto sunMasks = ResolveGraphSunShadowMasks(*graph);
+        const auto declare = [&](uint32_t index, uint32_t dispatchIndex, const GraphWorkDispatchUse *dispatch) {
             const auto &source = EffectivePass(index);
-            auto &pass = declarations[index];
+            const auto *command = source.PrimaryCommand();
+            steps.push_back({index, dispatchIndex});
+            auto &pass = declarations.emplace_back();
+            auto &stepInputs = inputReads.emplace_back();
             pass.sideEffect = source.sideEffect;
+            auto &transfer = passes[index].transfer;
+            if (command && source.type == GraphPassType::Copy)
+                transfer = PrepareGraphTransfer(*graph, *command, view);
+            const std::string_view discard = transfer && transfer->overwritesDestination
+                                                 ? command->destinationResource : std::string_view{};
             std::unordered_map<uint32_t, bool> writes;
             const auto read = [&](const std::string &name) {
                 pass.reads.push_back({versions[resources.at(name)]});
-                addInput(name, inputReads[index]);
+                addInput(name, stepInputs);
             };
             const auto write = [&](const std::string &name, bool retain) {
                 const auto id = resources.at(name);
                 auto [entry, inserted] = writes.try_emplace(id, retain);
                 entry->second |= retain;
             };
-            for (const auto &name : source.readTextures)
-                read(name);
-            for (const auto &[slot, name] : source.writeColors)
-                write(name, !source.clearColor);
-            if (!source.writeDepth.empty())
-                write(source.writeDepth, !source.clearDepth);
-            if (!source.resolveColor.empty())
-                write(source.resolveColor, false);
-            for (const auto &access : source.bufferAccesses) {
-                if (access.type == GraphBufferAccessType::StorageWrite ||
-                    access.type == GraphBufferAccessType::TransferWrite)
-                    write(access.resource, true);
-                else
-                    read(access.resource);
-            }
-            if (const auto *command = source.PrimaryCommand()) {
-                if (shadowAtlas && ReadsViewShadow(*command))
-                    read(shadowAtlas->name);
-                for (const auto &[name, resource] : command->inputBindings)
-                    read(resource);
-                if (!command->sourceResource.empty())
-                    read(command->sourceResource);
-                if (!command->destinationResource.empty())
-                    write(command->destinationResource, true);
-                if (command->type == GraphCommandType::ComputeWork) {
-                    const auto &work = *FindGraphWorkBinding(*graph, command->workBinding);
-                    const auto names = GraphWorkSlotNames(*graph, work);
-                    for (const auto &dispatch : work.recipe->GetDispatches()) {
-                        for (const auto &binding : dispatch.bindings) {
-                            const auto &name = names[binding.range.slot];
-                            const auto bits = static_cast<uint8_t>(binding.access);
-                            if (bits & static_cast<uint8_t>(rhi::ComputeBufferAccess::Read))
-                                read(name);
-                            if (bits & static_cast<uint8_t>(rhi::ComputeBufferAccess::Write))
-                                write(name, true);
-                        }
-                        if (dispatch.indirectArguments)
-                            read(names[dispatch.indirectArguments->slot]);
-                    }
+            if (dispatch) {
+                for (const auto &name : dispatch->sampledTextures)
+                    read(name);
+                for (const auto &use : dispatch->buffers) {
+                    if (use.Reads())
+                        read(use.resource);
+                    if (use.Has(GraphWorkBufferAccess::StorageWrite))
+                        write(use.resource, true);
+                }
+            } else {
+                auto &sunMask = passes[index].sunShadowMask;
+                sunMask = std::move(sunMasks[index]);
+                for (const auto &name : source.readTextures)
+                    read(name);
+                if (const auto accesses = materialDependencies.find(source.name); accesses != materialDependencies.end())
+                    for (const auto id : accesses->second)
+                        pass.reads.push_back({versions[id]});
+                if (!sunMask.empty() && !source.ReadsTexture(sunMask))
+                    read(sunMask);
+                const auto area = ResolveGraphPassExtent(*graph, source, width, height);
+                const auto retainAttachment = [&](const std::string &name, bool replacesContents) {
+                    return !GraphOverwritesAttachment(replacesContents, area,
+                                                      TextureDescription(name).ResolveExtent(width, height));
+                };
+                for (const auto &[slot, name] : source.writeColors)
+                    write(name, retainAttachment(name, source.clearColor || GraphFullscreenReplacesColor(command)));
+                if (!source.writeDepth.empty())
+                    write(source.writeDepth, retainAttachment(source.writeDepth, source.clearDepth));
+                if (!source.resolveColor.empty())
+                    write(source.resolveColor, retainAttachment(source.resolveColor, true));
+                for (const auto &access : source.bufferAccesses) {
+                    if (access.type == GraphBufferAccessType::StorageWrite ||
+                        access.type == GraphBufferAccessType::TransferWrite)
+                        write(access.resource, access.resource != discard);
+                    else
+                        read(access.resource);
+                }
+                if (command) {
+                    if (shadowAtlas && ReadsViewShadow(*command))
+                        read(shadowAtlas->name);
+                    for (const auto &[name, resource] : command->inputBindings)
+                        read(resource);
+                    if (!command->sourceResource.empty())
+                        read(command->sourceResource);
+                    if (!command->destinationResource.empty())
+                        write(command->destinationResource, command->destinationResource != discard);
                 }
             }
             for (const auto &[id, retain] : writes) {
@@ -368,15 +401,124 @@ struct WebRenderGraph::Impl
                 pass.writes.push_back(version);
                 pass.externalWrite |= exports.count(id) != 0;
             }
+        };
+        for (uint32_t index = 0; index < graph->passes.size(); ++index) {
+            const auto &source = EffectivePass(index);
+            const auto *command = source.PrimaryCommand();
+            if (command && command->type == GraphCommandType::ComputeWork) {
+                const auto &dispatches = *workStorage->passUses.at(source.name);
+                for (uint32_t dispatch = 0; dispatch < dispatches.size(); ++dispatch)
+                    declare(index, dispatch, &dispatches[dispatch]);
+            } else
+                declare(index, UINT32_MAX, nullptr);
         }
         auto schedule = CompileRenderGraphSchedule(declarations, versions[resources.at(graph->outputTexture)]);
         if (!schedule.unresolved.empty())
             throw std::invalid_argument("Render graph contains a dependency cycle: " + graph->name);
-        order = std::move(schedule.order);
-        for (const auto index : order)
+        execution.clear();
+        execution.reserve(schedule.order.size());
+        for (const auto step : schedule.order)
+            execution.push_back(steps[step]);
+        // An authored compute pass publishes one event at its last live dispatch.
+        order.clear();
+        std::vector<bool> seen(graph->passes.size());
+        for (auto step = execution.rbegin(); step != execution.rend(); ++step) {
+            if (!seen[step->pass]) {
+                seen[step->pass] = true;
+                order.push_back(step->pass);
+            }
+        }
+        std::reverse(order.begin(), order.end());
+        const auto lifetimes = FindRenderGraphLifetimes(declarations, schedule.order, versions.size());
+        AllocateFrameImages(resources, lifetimes, shadowAtlas);
+        AllocateFrameBuffers(resources, lifetimes);
+        for (const auto index : schedule.order)
             for (const auto *input : inputReads[index])
                 if (std::find(liveBufferInputs.begin(), liveBufferInputs.end(), input) == liveBufferInputs.end())
                     liveBufferInputs.push_back(input);
+    }
+
+    void AllocateFrameImages(const std::unordered_map<std::string, uint32_t> &ids,
+                             const std::vector<GraphResourceLifetime> &lifetimes, const GraphTextureDesc *shadowAtlas)
+    {
+        const auto &descriptions = graph->textures;
+        std::vector<GraphTransientAllocation> candidates;
+        for (uint32_t index = 0; index < descriptions.size(); ++index) {
+            const auto &texture = descriptions[index];
+            const auto &lifetime = lifetimes[ids.at(texture.name)];
+            if (textures.count(texture.name) || texture.role != GraphTextureRole::Transient || &texture == shadowAtlas ||
+                texture.name == graph->outputTexture || lifetime.first == UINT32_MAX || lifetime.firstUseReadsContents)
+                continue;
+            const auto passIndex = execution[lifetime.first].pass;
+            const auto &pass = EffectivePass(passIndex);
+            if (pass.type != GraphPassType::Raster)
+                continue;
+            const auto extent = texture.ResolveExtent(width, height);
+            const bool clearsColor = pass.clearColor || GraphFullscreenReplacesColor(pass.PrimaryCommand());
+            const bool clearsAttachment = (pass.clearDepth && pass.writeDepth == texture.name) ||
+                                          (clearsColor && std::any_of(pass.writeColors.begin(), pass.writeColors.end(),
+                                              [&](const auto &color) { return color.second == texture.name; }));
+            const auto area = ResolveGraphPassExtent(*graph, pass, width, height);
+            const bool fullyOverwritten = GraphOverwritesAttachment(clearsAttachment, area, extent);
+            if (fullyOverwritten) {
+                candidates.push_back({index, lifetime.first, lifetime.last,
+                                      {uint32_t(texture.EffectiveFormat(view)), extent.first, extent.second,
+                                       texture.EffectiveSamples(samples), uint32_t(texture.IsDepth())}});
+                if (GraphCanDiscardAttachmentStore(lifetime.first, lifetime.last, lifetime.first,
+                                                   fullyOverwritten, true)) {
+                    auto &raster = passes[passIndex].raster;
+                    if (pass.writeDepth == texture.name)
+                        raster.depth.store = rhi::AttachmentStore::Discard;
+                    for (const auto &[slot, color] : pass.writeColors)
+                        if (color == texture.name)
+                            raster.colors[slot].store = rhi::AttachmentStore::Discard;
+                }
+            }
+        }
+        const auto owners = PlanRenderGraphTransientAllocations(std::move(candidates), descriptions.size());
+        for (uint32_t index = 0; index < descriptions.size(); ++index) {
+            const auto &texture = descriptions[index];
+            const bool used = lifetimes[ids.at(texture.name)].first != UINT32_MAX || texture.name == graph->outputTexture;
+            if (used && owners[index] == index && !texture.IsWorldRayPage() && !textures.count(texture.name))
+                textures.emplace(texture.name, Allocate(texture, view));
+        }
+        for (uint32_t index = 0; index < descriptions.size(); ++index)
+            if (owners[index] != index)
+                textures.emplace(descriptions[index].name, textures.at(descriptions[owners[index]].name));
+    }
+
+    void AllocateFrameBuffers(const std::unordered_map<std::string, uint32_t> &ids,
+                              const std::vector<GraphResourceLifetime> &lifetimes)
+    {
+        const auto &buffers = graph->buffers;
+        std::vector<uint32_t> live;
+        std::vector<GraphTransientAllocation> candidates;
+        for (uint32_t index = 0; index < buffers.size(); ++index) {
+            const auto &buffer = buffers[index];
+            const auto &lifetime = lifetimes[ids.at(buffer.name)];
+            if (!IsTransientBuffer(buffer) || lifetime.first == UINT32_MAX)
+                continue;
+            live.push_back(index);
+            const auto first = execution[lifetime.first].pass;
+            const auto &transfer = passes[first].transfer;
+            if (!lifetime.firstUseReadsContents && !buffer.exportLayout && transfer &&
+                transfer->overwritesDestination && EffectivePass(first).PrimaryCommand()->destinationResource == buffer.name)
+                candidates.push_back({index, lifetime.first, lifetime.last, {buffer.byteSize, buffer.usage, 0, 0, 0}});
+        }
+
+        const auto owners = PlanRenderGraphTransientAllocations(std::move(candidates), buffers.size());
+        for (const auto index : live) {
+            if (owners[index] != index)
+                continue;
+            const auto &buffer = buffers[index];
+            const auto handle = device.CreateBuffer({buffer.byteSize, static_cast<rhi::BufferUsageFlags>(buffer.usage)});
+            if (!handle.IsValid())
+                throw std::runtime_error("Could not allocate graph buffer: " + buffer.name);
+            transientBuffers.emplace(buffer.name, std::make_shared<rhi::BufferResource>(device, handle, buffer.byteSize));
+        }
+        for (const auto index : live)
+            if (owners[index] != index)
+                transientBuffers.emplace(buffers[index].name, transientBuffers.at(buffers[owners[index]].name));
     }
 
     void CompileRaster(size_t index, const rhi::RenderViewContext &view)
@@ -388,13 +530,15 @@ struct WebRenderGraph::Impl
         const auto extent = ResolveGraphPassExtent(*graph, source, width, height);
         pass.raster.width = extent.first;
         pass.raster.height = extent.second;
+        const bool clearsColor = source.clearColor || GraphFullscreenReplacesColor(source.PrimaryCommand());
         for (const auto &[slot, name] : source.writeColors) {
             const auto &texture = textures.at(name);
             auto &attachment = pass.raster.colors[slot];
             attachment.view = texture->GetView();
             attachment.format = texture->GetFormat();
-            attachment.load = source.clearColor ? rhi::AttachmentLoad::Clear : rhi::AttachmentLoad::Load;
-            attachment.clear = {source.clearColorR, source.clearColorG, source.clearColorB, source.clearColorA};
+            attachment.load = clearsColor ? rhi::AttachmentLoad::Clear : rhi::AttachmentLoad::Load;
+            if (source.clearColor)
+                attachment.clear = {source.clearColorR, source.clearColorG, source.clearColorB, source.clearColorA};
             pass.raster.colorCount = std::max(pass.raster.colorCount, uint32_t(slot + 1));
             if (IsHistory(TextureDescription(name)))
                 pass.historyColors.emplace_back(slot, name);
@@ -433,44 +577,37 @@ struct WebRenderGraph::Impl
                 command.fullscreenProgram ? command.fullscreenProgram : fullscreen.AcquireProgram(command.shaderName);
             if (!program)
                 throw std::invalid_argument("Fullscreen asset is unavailable: " + command.shaderName);
-            FullscreenPipelineKey key;
-            key.program = program;
-            key.shaderName = command.shaderName;
-            key.samples = materialPass.samples;
-            key.colorCount = pass.raster.colorCount;
-            for (uint32_t index = 0; index < key.colorCount; ++index)
-                key.colorFormats[index] = pass.raster.colors[index].format;
-            key.depthFormat = pass.raster.depth.format;
-            key.depth.testEnabled = command.depthTest;
-            key.depth.writeEnabled = command.depthWrite;
-            key.depth.compare = rhi::ReverseDepthCompare(command.depthCompare);
-            key.alphaBlend = command.alphaBlend;
-            key.useDynamicRendering = true;
-            prepared.pipeline = fullscreen.EnsurePipeline(key);
             prepared.parameters = FullscreenRenderer::PrepareParameters(*program, command.parameters);
+            const auto inputs = PrepareGraphFullscreenInputs(*graph, source, command, *program, prepared.parameters);
+            prepared.pipeline = fullscreen.EnsurePipeline(
+                GraphFullscreenPipelineKey(source, command, materialPass, std::move(program)));
             prepared.parameterBlock = command.parameterBlock;
             for (const auto &[name, value] : command.parameters)
                 prepared.parameterNames.push_back(name);
-            for (const auto &name : prepared.pipeline.inputNames) {
-                const auto binding = std::find_if(command.inputBindings.begin(), command.inputBindings.end(),
-                                                  [&](const auto &input) { return input.first == name; });
-                if (binding == command.inputBindings.end())
-                    throw std::invalid_argument("Unbound graph input: " + source.name + "/" + name);
-                const auto buffer = std::find_if(graph->buffers.begin(), graph->buffers.end(),
-                                                 [&](const auto &item) { return item.name == binding->second; });
-                if (buffer != graph->buffers.end()) {
+            prepared.inputs.reserve(inputs.size());
+            for (const auto &sourceInput : inputs) {
+                if (const auto *buffer = sourceInput.buffer) {
                     FullscreenResourceInput input;
                     if (buffer->HasFrameBuffer())
-                        prepared.frameBufferInputs.emplace_back(uint32_t(prepared.inputs.size()), buffer->frameBuffer);
+                        prepared.frameBufferInputs.push_back(
+                            {static_cast<uint32_t>(prepared.inputs.size()), buffer, sourceInput.bufferLayout});
                     else {
+                        const auto range =
+                            sourceInput.bufferLayout.BindRange(*buffer, buffer->byteSize, device.GetCapabilities());
                         input.buffer = GetBuffer(buffer->name);
-                        input.byteOffset = buffer->byteOffset;
-                        input.byteSize = buffer->byteSize;
+                        input.byteOffset = range.offset;
+                        input.byteSize = range.size;
+                        input.dataByteOffset = range.dataOffset;
                     }
                     prepared.inputs.push_back(input);
                     continue;
                 }
-                const auto &textureDesc = TextureDescription(binding->second);
+                const auto &textureDesc = *sourceInput.texture;
+                const auto &resourceName = textureDesc.name;
+                const auto format = textureDesc.IsWorldRayPage() ? textureDesc.EffectiveFormat(view)
+                                                                 : textures.at(resourceName)->GetFormat();
+                const auto &reflected = *sourceInput.resource;
+                textureDesc.ValidateSampledInput(reflected.binding, format, reflected.name);
                 if (textureDesc.IsWorldRayPage()) {
                     const auto pageClass = textureDesc.role == GraphTextureRole::WorldRayColorPages
                                                ? raytracing::RayTexturePageClass::Color
@@ -479,14 +616,12 @@ struct WebRenderGraph::Impl
                     prepared.inputs.emplace_back();
                     continue;
                 }
-                const bool rawSamples = std::any_of(
-                    program->code->resources.begin(), program->code->resources.end(),
-                    [&](const auto &resource) { return resource.name == name && resource.binding.multisampled; });
-                const auto texture = SampledTexture(binding->second, rawSamples, view);
+                const bool rawSamples = reflected.binding.multisampled;
+                const auto texture = SampledTexture(resourceName, rawSamples, view);
                 if (IsHistory(textureDesc))
                     prepared.historyInputs.push_back({static_cast<uint32_t>(prepared.inputs.size()), &textureDesc});
-                if (!rawSamples && resolved.count(binding->second))
-                    pass.resolvedInputs.push_back(binding->second);
+                if (!rawSamples && resolved.count(resourceName))
+                    pass.resolvedInputs.push_back(resourceName);
                 FullscreenResourceInput input;
                 input.view = texture->GetView();
                 input.format = texture->GetFormat();
@@ -564,21 +699,13 @@ struct WebRenderGraph::Impl
         }
     }
 
-    void CopyRegion(wgpu::CommandEncoder encoder, Texture source, Texture destination, uint32_t sourceX,
-                    uint32_t sourceY, uint32_t destinationX, uint32_t destinationY, uint32_t copyWidth,
-                    uint32_t copyHeight, rhi::SampleCount count)
+    void CopyRegion(wgpu::CommandEncoder encoder, const Texture &source, const Texture &destination,
+                    const rhi::TextureCopyRegion &region, rhi::SampleCount count)
     {
         if (source == destination)
             return;
         const bool depth = rhi::IsDepthFormat(destination->GetFormat());
         if (!depth && count == rhi::SampleCount::One && source->GetFormat() == destination->GetFormat()) {
-            rhi::TextureCopyRegion region;
-            region.sourceX = sourceX;
-            region.sourceY = sourceY;
-            region.destinationX = destinationX;
-            region.destinationY = destinationY;
-            region.width = copyWidth;
-            region.height = copyHeight;
             WebGpuTransferCommandContext context;
             device.MakeTransferCommandEncoder(context, encoder)
                 .CopyTexture(source->GetTexture(), destination->GetTexture(), region);
@@ -595,8 +722,8 @@ struct WebRenderGraph::Impl
                 std::make_unique<TextureRegionRenderer>(device, program.targets[0], destination->GetFormat(), count);
         }
         rhi::RasterPassDescription description;
-        description.width = destinationX + copyWidth;
-        description.height = destinationY + copyHeight;
+        description.width = region.destinationX + region.width;
+        description.height = region.destinationY + region.height;
         if (depth) {
             description.depth.view = destination->GetView();
             description.depth.format = destination->GetFormat();
@@ -608,12 +735,25 @@ struct WebRenderGraph::Impl
         WebGpuRasterPass native;
         device.PrepareRasterPass(description, native);
         auto pass = encoder.BeginRenderPass(&native.descriptor);
-        pass.SetViewport(destinationX, destinationY, copyWidth, copyHeight, 0, 1);
-        pass.SetScissorRect(destinationX, destinationY, copyWidth, copyHeight);
+        pass.SetViewport(region.destinationX, region.destinationY, region.width, region.height, 0, 1);
+        pass.SetScissorRect(region.destinationX, region.destinationY, region.width, region.height);
         WebGpuGraphicsCommandContext context;
-        renderer->Record(device.MakeGraphicsCommandEncoder(context, pass), std::move(source), sourceX, sourceY,
-                         destinationX, destinationY);
+        renderer->Record(device.MakeGraphicsCommandEncoder(context, pass), source, region.sourceX, region.sourceY,
+                         region.destinationX, region.destinationY);
         pass.End();
+    }
+
+    void CopyRegion(wgpu::CommandEncoder encoder, const Texture &source, const Texture &destination, uint32_t sourceX,
+                    uint32_t sourceY, uint32_t destinationX, uint32_t destinationY, uint32_t copyWidth,
+                    uint32_t copyHeight, rhi::SampleCount count)
+    {
+        rhi::TextureCopyRegion region{rhi::TextureBufferCopyRegion::AspectFor(destination->GetFormat()),
+                                      0, 0, 0, 0, copyWidth, copyHeight};
+        region.sourceX = sourceX;
+        region.sourceY = sourceY;
+        region.destinationX = destinationX;
+        region.destinationY = destinationY;
+        CopyRegion(encoder, source, destination, region, count);
     }
 
     Texture CameraAttachment(const GraphTextureDesc &description) const
@@ -645,8 +785,8 @@ struct WebRenderGraph::Impl
         const auto &output = viewport.Output();
         if (!output)
             return;
-        CopyRegion(encoder, graph->outputDisplayEncoded ? cameraTarget->color : finalColor, output->color, 0, 0,
-                   viewport.X(), viewport.Y(), width, height, rhi::SampleCount::One);
+        CopyRegion(encoder, finalColor, output->color, 0, 0, viewport.X(), viewport.Y(), width, height,
+                   rhi::SampleCount::One);
         if (!viewport.IsPartial())
             return;
         if (output->multisampleColor)
@@ -668,20 +808,12 @@ WebRenderGraph::~WebRenderGraph()
     m_impl->results.Cancel("render view was destroyed");
 }
 
-RenderViewAccess WebRenderGraph::GetResourceAccess(const std::vector<MaterialTextureRead> &materialReads) const
+RenderViewAccess WebRenderGraph::GetResourceAccess() const
 {
     const auto &s = *m_impl;
     RenderViewAccess access;
     access.viewId = s.view.id;
     access.admitted = !AppendPendingGraphBufferResults(access, s.liveBufferInputs);
-    const auto addRead = [&](const rhi::TextureResource *resource, bool requireWrite) {
-        const auto found = std::find_if(access.reads.begin(), access.reads.end(),
-                                        [&](const auto &read) { return read.texture == resource; });
-        if (found == access.reads.end())
-            access.reads.emplace_back(resource, requireWrite);
-        else
-            found->requiresProducer |= requireWrite;
-    };
     if (const auto &output = s.viewport.Output()) {
         access.writes.push_back(output->color.get());
         if (output->multisampleColor)
@@ -704,22 +836,25 @@ RenderViewAccess WebRenderGraph::GetResourceAccess(const std::vector<MaterialTex
             continue;
         }
         const auto reads =
-            texture.name == s.graph->outputTexture || std::any_of(s.order.begin(), s.order.end(), [&](uint32_t index) {
-                return s.graph->passes[index].ReadsTexture(texture.name);
-            });
+            texture.name == s.graph->outputTexture || texture.name == s.graph->linearOutputTexture ||
+            std::any_of(s.order.begin(), s.order.end(),
+                        [&](uint32_t index) { return s.graph->passes[index].ReadsTexture(texture.name); });
         if (reads)
-            addRead(resource, texture.requireCurrentWrite);
+            access.AddTextureRead(resource, texture.requireCurrentWrite);
     }
-    for (const auto &read : materialReads)
-        if (!HasLocalGraphTextureProducer(*s.graph, read))
-            addRead(read.generation->color.get(), false);
+    for (const auto &read : s.materialReads) {
+        const bool live = std::any_of(s.order.begin(), s.order.end(),
+                                      [&](uint32_t index) { return s.graph->passes[index].name == read.passName; });
+        if (live && !HasLocalGraphTextureProducer(*s.graph, read))
+            access.AddTextureRead(read.generation->color.get(), false);
+    }
     return access;
 }
 
 bool WebRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, const rhi::RenderViewContext &view,
                            const ImportTexture &imports, const std::optional<GraphPassDesc> &cameraClear,
                            std::shared_ptr<const rhi::RenderTextureGeneration> output, const glm::vec4 &rect,
-                           bool sampleParticleDepth)
+                           bool sampleParticleDepth, std::vector<MaterialTextureRead> materialReads)
 {
     auto &s = *m_impl;
     const bool sameAssets =
@@ -741,7 +876,8 @@ bool WebRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, 
     if (s.graph == graph && s.width == view.width && s.height == view.height && s.view.samples == view.samples &&
         s.view.colorFormat == view.colorFormat && s.view.depthFormat == view.depthFormat &&
         s.view.revision == view.revision && s.viewport.Output() == output && s.cameraRect == rect && sameClear &&
-        sameAssets && s.sampleParticleDepth == sampleParticleDepth && !protectedWrites) {
+        sameAssets && s.sampleParticleDepth == sampleParticleDepth && s.materialReads == materialReads &&
+        !protectedWrites) {
         if (cameraClear && s.cameraClearIndex != SIZE_MAX) {
             const std::array<float, 4> color{cameraClear->clearColorR, cameraClear->clearColorG,
                                              cameraClear->clearColorB, cameraClear->clearColorA};
@@ -773,6 +909,7 @@ bool WebRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, 
     if (topologyChanged || (graph->sourceRevision && graph->sourceRevision != s.graph->sourceRevision))
         s.results.Reset("render graph definition changed");
     s.graph = std::move(graph);
+    s.materialReads = std::move(materialReads);
     s.width = view.width;
     s.height = view.height;
     s.samples = uint32_t(view.samples);
@@ -816,32 +953,30 @@ bool WebRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, 
         if (!texture) {
             if (description.role != GraphTextureRole::Transient && description.role != GraphTextureRole::Camera)
                 throw std::invalid_argument("Missing imported graph texture: " + description.name);
+            if (description.role == GraphTextureRole::Transient)
+                continue;
             texture = s.Allocate(description, view);
         }
         if (description.IsViewDepth())
             s.viewAttachments.depth = texture;
+        if (description.role == GraphTextureRole::Asset &&
+            texture->GetViewDesc().dimension != description.SampledViewDimension())
+            throw std::invalid_argument("Texture asset '" + description.name + "' changed dimension after graph creation");
         s.textures.emplace(description.name, std::move(texture));
     }
     s.PrepareBuffers();
     const auto *shadowAtlas = FindViewShadowAtlas(*s.graph);
-    if (shadowAtlas) {
-        s.viewAttachments.shadowAtlas = s.textures.at(shadowAtlas->name);
-        s.viewAttachments.shadowResolution = shadowAtlas->ResolveExtent(s.width, s.height).first;
-    }
+    s.passes.resize(s.graph->passes.size());
     s.CompileSchedule(shadowAtlas);
-    for (const auto index : s.order) {
-        const auto *command = s.graph->passes[index].PrimaryCommand();
-        const auto name = command ? command->TransparentLayer() : std::string_view{};
-        if (!name.empty()) {
-            s.viewAttachments.transparentLayer = s.textures.at(std::string(name));
-            break;
+    if (shadowAtlas)
+        if (const auto texture = s.textures.find(shadowAtlas->name); texture != s.textures.end()) {
+            s.viewAttachments.shadowAtlas = texture->second;
+            s.viewAttachments.shadowResolution = shadowAtlas->ResolveExtent(s.width, s.height).first;
         }
-    }
     s.eventPasses.clear();
     for (const auto index : s.order)
         if (!s.graph->passes[index].events.empty())
             s.eventPasses.push_back(index);
-    s.passes.resize(s.graph->passes.size());
     for (const auto index : s.order)
         if (s.graph->passes[index].type == GraphPassType::Raster)
             s.CompileRaster(index, view);
@@ -888,7 +1023,7 @@ void WebRenderGraph::UpdateParameters(const std::vector<GraphParameterBlockUpdat
 void WebRenderGraph::Record(wgpu::CommandEncoder encoder, const FullscreenViewResources &view,
                             const raytracing::RayWorldGeometryBinding &rays,
                             const raytracing::RayWorldMaterialPublication *worldRayMaterials,
-                            const raytracing::RayTailCacheBinding &tail, const RecordRaster &raster)
+                            const RecordRaster &raster)
 {
     auto &s = *m_impl;
     std::array<rhi::BufferBinding, static_cast<size_t>(GraphFrameBuffer::Count)> frameBuffers{};
@@ -904,22 +1039,42 @@ void WebRenderGraph::Record(wgpu::CommandEncoder encoder, const FullscreenViewRe
     }
     if (worldRayMaterials)
         bindBuffer(GraphFrameBuffer::WorldRayLitMaterials, *worldRayMaterials->materials);
-    for (size_t i = 0; i < tail.buffers.size(); ++i)
-        if (tail.buffers[i]) {
-            const auto source = static_cast<size_t>(GraphFrameBuffer::WorldRayTailRead) + i;
-            frameBuffers[source] = {0, rhi::BindingType::StorageBuffer, tail.buffers[i]->GetBuffer(), 0,
-                                    tail.byteSizes[i]};
-        }
     s.fullscreen.ResetPool();
     s.RestoreViewport(encoder);
     s.RecordHistoryBindings(encoder);
-    for (const auto index : s.order) {
-        const auto &source = s.graph->passes[index];
-        if (source.rayTailBatch && (!tail.batch || !tail.batch->Allows(source.rayTailBatch)))
+    for (size_t next = 0; next < s.execution.size();) {
+        const auto step = s.execution[next++];
+        const auto &source = s.graph->passes[step.pass];
+        if (step.dispatch != UINT32_MAX) {
+            wgpu::ComputePassDescriptor description;
+            description.label = source.name.c_str();
+            auto pass = encoder.BeginComputePass(&description);
+            WebGpuComputeCommandContext context;
+            auto commands = s.device.MakeComputeCommandEncoder(context, pass);
+            const auto &dispatches = s.workStorage->passInstances.at(source.name)->GetDispatches();
+            const auto record = [&](uint32_t dispatch) {
+                if (!dispatches[dispatch].RecordOne(commands))
+                    throw std::runtime_error("Prepared graph work could not record: " + source.name);
+            };
+            record(step.dispatch);
+            while (next < s.execution.size() && s.execution[next].pass == step.pass)
+                record(s.execution[next++].dispatch);
+            pass.End();
             continue;
-        auto &prepared = s.passes[index];
+        }
+        auto &prepared = s.passes[step.pass];
         s.RecordResolves(encoder, prepared.resolves);
         if (source.type == GraphPassType::Raster) {
+            const auto *sunMask = prepared.sunShadowMask.empty()
+                                      ? nullptr
+                                      : s.textures.at(prepared.sunShadowMask).get();
+            auto passView = view;
+            FullscreenViewBindings passBindings;
+            if (sunMask && view.perView) {
+                passBindings = *view.perView;
+                passBindings.textures[kSunShadowMaskViewBinding] = SunShadowMaskBinding(sunMask->GetView());
+                passView.perView = &passBindings;
+            }
             auto pass = encoder.BeginRenderPass(&prepared.native.descriptor);
             for (size_t commandIndex = 0; commandIndex < source.commands.size(); ++commandIndex) {
                 const auto &command = source.commands[commandIndex];
@@ -927,14 +1082,17 @@ void WebRenderGraph::Record(wgpu::CommandEncoder encoder, const FullscreenViewRe
                     WebGpuGraphicsCommandContext context;
                     auto commands = s.device.MakeGraphicsCommandEncoder(context, pass);
                     auto &program = prepared.fullscreen[commandIndex];
-                    for (const auto &[inputIndex, source] : program.frameBufferInputs) {
-                        auto &input = program.inputs[inputIndex];
-                        const auto &binding = frameBuffers[static_cast<size_t>(source)];
+                    for (const auto &source : program.frameBufferInputs) {
+                        auto &input = program.inputs[source.index];
+                        const auto &binding = frameBuffers[static_cast<size_t>(source.buffer->frameBuffer)];
                         if (!binding.buffer.IsValid())
                             throw std::logic_error("A fullscreen view frame buffer is unavailable");
+                        const auto range = source.layout.BindRange(*source.buffer, binding.byteSize,
+                                                                   s.device.GetCapabilities());
                         input.buffer = binding.buffer;
-                        input.byteOffset = binding.offset;
-                        input.byteSize = binding.byteSize;
+                        input.byteOffset = binding.offset + range.offset;
+                        input.byteSize = range.size;
+                        input.dataByteOffset = range.dataOffset;
                     }
                     for (const auto &[inputIndex, pageClass] : program.worldRayPageInputs) {
                         if (!worldRayMaterials)
@@ -954,76 +1112,29 @@ void WebRenderGraph::Record(wgpu::CommandEncoder encoder, const FullscreenViewRe
                                              s.histories.at(binding.texture->temporalKey).valid;
                     }
                     s.fullscreen.DrawProgram(commands, program.pipeline, program.inputs.data(), program.parameters,
-                                             nullptr, view);
+                                             nullptr, passView);
                 } else
-                    raster(pass, command, prepared.raster, prepared.material, prepared.particleDepth.get());
+                    raster(pass, command, prepared.raster, prepared.material, prepared.particleDepth.get(), sunMask);
             }
             pass.End();
         } else if (const auto *command = source.PrimaryCommand()) {
-            if (command->type == GraphCommandType::RayTailPrepare || command->type == GraphCommandType::RayTailMerge) {
-                auto pass = encoder.BeginComputePass();
-                WebGpuComputeCommandContext context;
-                auto commands = s.device.MakeComputeCommandEncoder(context, pass);
-                const bool prepare = command->type == GraphCommandType::RayTailPrepare;
-                std::array<rhi::TextureViewHandle, 2> images{};
-                for (const auto &[port, name] : command->inputBindings)
-                    images.at(prepare ? static_cast<size_t>(port.back() - '0') : 0) = s.textures.at(name)->GetView();
-                if (prepare)
-                    tail.batch->RecordPrepare(commands, images);
-                else
-                    tail.batch->RecordMerge(commands, images[0]);
-                pass.End();
-            } else if (command->type == GraphCommandType::ComputeWork) {
-                auto pass = encoder.BeginComputePass();
-                WebGpuComputeCommandContext context;
-                auto commands = s.device.MakeComputeCommandEncoder(context, pass);
-                const auto &instance = *s.workStorage->passInstances.at(source.name);
-                for (const auto &dispatch : instance.GetDispatches())
-                    if (!dispatch.RecordOne(commands))
-                        throw std::runtime_error("Prepared graph work could not record: " + source.name);
-                pass.End();
-            } else if (source.type == GraphPassType::Copy) {
-                WebGpuTransferCommandContext context;
-                auto commands = s.device.MakeTransferCommandEncoder(context, encoder);
-                const auto buffer = [&](const std::string &name) -> const GraphBufferDesc & {
-                    return *std::find_if(s.graph->buffers.begin(), s.graph->buffers.end(),
-                                         [&](const auto &item) { return item.name == name; });
-                };
-                switch (command->type) {
-                case GraphCommandType::CopyBuffer: {
-                    const auto &from = buffer(command->sourceResource);
-                    const auto &to = buffer(command->destinationResource);
-                    commands.CopyBuffer(s.GetBuffer(from.name), s.GetBuffer(to.name),
-                                        GraphBufferCopyRegion(*command, from, to));
-                    break;
-                }
-                case GraphCommandType::CopyTexture: {
-                    const auto &from = s.textures.at(command->sourceResource);
-                    const auto &to = s.textures.at(command->destinationResource);
-                    const auto &fromDesc = s.TextureDescription(command->sourceResource);
-                    const auto &toDesc = s.TextureDescription(command->destinationResource);
-                    const auto region = GraphTextureCopyRegion(fromDesc, toDesc, s.view);
-                    s.CopyRegion(encoder, from, to, 0, 0, 0, 0, region.width, region.height,
-                                 static_cast<rhi::SampleCount>(fromDesc.EffectiveSamples(s.samples)));
-                    break;
-                }
-                case GraphCommandType::CopyTextureToBuffer:
-                case GraphCommandType::CopyBufferToTexture: {
-                    const bool toBuffer = command->type == GraphCommandType::CopyTextureToBuffer;
-                    const auto &imageName = toBuffer ? command->sourceResource : command->destinationResource;
-                    const auto &value = buffer(toBuffer ? command->destinationResource : command->sourceResource);
-                    const auto &texture = s.textures.at(imageName);
-                    const auto region =
-                        GraphTextureBufferCopyRegion(*command, s.TextureDescription(imageName), value, s.view);
-                    const auto handle = s.GetBuffer(value.name);
-                    const bool copied = toBuffer ? commands.CopyTextureToBuffer(texture->GetTexture(), handle, region)
-                                                 : commands.CopyBufferToTexture(handle, texture->GetTexture(), region);
-                    if (!copied)
+            if (prepared.transfer) {
+                const auto &transfer = *prepared.transfer;
+                if (transfer.type == GraphCommandType::CopyTexture) {
+                    s.CopyRegion(encoder, s.textures.at(command->sourceResource),
+                                 s.textures.at(command->destinationResource),
+                                 std::get<rhi::TextureCopyRegion>(transfer.region), transfer.textureSamples);
+                } else {
+                    const auto resource = [&](const std::string &name, bool texture) -> GraphTransferResource {
+                        if (texture)
+                            return s.textures.at(name)->GetTexture();
+                        return s.GetBuffer(name);
+                    };
+                    WebGpuTransferCommandContext context;
+                    auto commands = s.device.MakeTransferCommandEncoder(context, encoder);
+                    if (!transfer.Record(commands, resource(command->sourceResource, transfer.ReadsTexture()),
+                                         resource(command->destinationResource, transfer.WritesTexture())))
                         throw std::runtime_error("Graph texture-buffer copy failed: " + s.device.LastError());
-                    break;
-                }
-                default:
-                    throw std::logic_error("Unexpected command in a graph copy pass");
                 }
             }
         }

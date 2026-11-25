@@ -1,6 +1,7 @@
 #pragma once
 
 #include "WebUIMaterialCache.h"
+#include <function/renderer/gui/CompletedUISnapshot.h>
 #include <function/renderer/rhi/RhiTexture.h>
 #include <glm/mat4x4.hpp>
 #include <glm/vec4.hpp>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,19 +33,18 @@ class WebGpuRhiDevice;
 
 /// Engine-owned Screen UI consumer for the WebGPU Player.
 ///
-/// Python submits the same runtime UI packets used by the Vulkan Player. This
-/// class owns only command accumulation, font-atlas upload, and WebGPU draw
-/// recording; no visible browser DOM participates in presentation.
+/// The shared render callback supplies runtime UI commands. Publications retain
+/// immutable geometry and bindings for the World and each camera.
 class WebScreenUIRenderer final
 {
   public:
     WebScreenUIRenderer();
     ~WebScreenUIRenderer();
 
-    bool Initialize(WebGpuRhiDevice &device, WebSceneRenderer &scene);
+    void Initialize(WebGpuRhiDevice &device, WebSceneRenderer &scene);
+    bool SetDefaultFont(const std::string &path, const std::string &cjkPath);
     void StageFrame(const EngineGlobalsUBO &frame, uint32_t width, uint32_t height);
     void BeginFrame(uint32_t width, uint32_t height);
-    bool BeginFrameCached(uint32_t width, uint32_t height, uint64_t contentRevision);
     void PruneUnusedMaterials();
     void PushClipRect(int list, float minX, float minY, float maxX, float maxY);
     void PopClipRect(int list);
@@ -74,13 +75,22 @@ class WebScreenUIRenderer final
                                          const std::string &wrapMode = "clamp", int anisoLevel = 1);
     void ReleaseTexture(uint64_t textureId);
 
-    bool Render(wgpu::RenderPassEncoder pass, int list, uint32_t width, uint32_t height,
-                    const MaterialPassPipelineDescriptor &target);
-    bool RenderWorld(wgpu::RenderPassEncoder pass, Camera &camera, uint32_t width, uint32_t height,
-                         const MaterialPassPipelineDescriptor &target, uint32_t layerMask = 0xffffffffu);
+    struct CommandLists;
+    using Commands = std::shared_ptr<const CommandLists>;
+    [[nodiscard]] uint64_t TextureRevision() const noexcept { return m_textureRevision; }
+    [[nodiscard]] Commands RecordCommands();
+    [[nodiscard]] CompletedUIFrame CaptureCommands(std::shared_ptr<const RenderWorldFrame> world, Commands commands);
+    [[nodiscard]] CompletedUIFrame CaptureCommands(std::shared_ptr<const RenderWorldFrame> world);
+    bool Render(const CompletedUIFrame &ui, wgpu::RenderPassEncoder pass, int list, uint32_t width, uint32_t height,
+                const MaterialPassPipelineDescriptor &target);
+    bool RenderWorld(const CompletedUIFrame &ui, wgpu::RenderPassEncoder pass, const RenderViewData &camera,
+                     uint32_t width, uint32_t height, const MaterialPassPipelineDescriptor &target,
+                     uint32_t layerMask = 0xffffffffu);
 
   private:
     using MaterialBinding = UIShaderMaterialBinding;
+    struct Geometry;
+    struct Snapshot;
 
     struct BindingBoundary
     {
@@ -108,35 +118,13 @@ class WebScreenUIRenderer final
     using GPUVertex = UIQuadVertex;
     using WorldVertex = UIWorldVertex;
 
-    struct alignas(16) WorldConstants
-    {
-        glm::mat4 viewProjection{1.0f};
-        glm::vec4 materialColor{1.0f};
-        float alphaClipThreshold = 0.0f;
-        float alphaClipEnabled = 0.0f;
-        float screenScale[2]{};
-        glm::vec4 cameraRight{1.0f, 0.0f, 0.0f, 0.0f};
-        glm::vec4 cameraUp{0.0f, 1.0f, 0.0f, 0.0f};
-    };
-
-    struct alignas(16) ScreenConstants
-    {
-        float scale[2]{};
-        float translate[2]{};
-        float encodeSample = 0.0f;
-        float padding[3]{};
-        glm::vec4 materialColor{1.0f};
-        float alphaClipThreshold = 0.0f;
-        float alphaClipEnabled = 0.0f;
-        float tailPadding[2]{};
-    };
+    using WorldConstants = WorldUIPushConstants;
+    using ScreenConstants = ScreenUIPushConstants;
 
     struct GPUTexture
     {
         std::shared_ptr<const rhi::TextureGpuView> resource;
-        wgpu::TextureView view;
-        wgpu::Sampler sampler;
-        wgpu::BindGroup group;
+        WebUIMaterialCache::Group group;
         std::string filterMode = "bilinear";
         std::string wrapMode = "clamp";
         int anisoLevel = 1;
@@ -145,35 +133,21 @@ class WebScreenUIRenderer final
     };
 
     ImDrawList *DrawList(int list) const;
-    bool CreatePipelineAndFontAtlas();
-    [[nodiscard]] std::pair<wgpu::Sampler, std::string> ResolveMaterialSampler(const MaterialBinding &binding,
-                                                                               uint64_t textureId);
+    [[nodiscard]] std::string ResolveMaterialSampler(const MaterialBinding &binding, uint64_t textureId);
     bool RefreshFontAtlas();
     bool UploadFontAtlas();
-    bool EnsureBuffer(wgpu::Buffer &buffer, uint64_t &capacity, uint64_t required, wgpu::BufferUsage usage);
+    [[nodiscard]] rhi::BufferHandle PrepareConstants(int list, uint64_t required);
+    [[nodiscard]] std::shared_ptr<const Geometry> CaptureGeometry(int list, const ImDrawList &source);
+    [[nodiscard]] std::shared_ptr<const Geometry> PublishGeometry(int list, const void *vertices, size_t vertexBytes,
+                                                                  const ImDrawIdx *indices, size_t indexBytes);
 
     WebGpuRhiDevice *m_rhi = nullptr;
-    wgpu::Device m_device;
-    wgpu::Queue m_queue;
     std::unique_ptr<WebUIMaterialCache> m_materials;
-    wgpu::BindGroupLayout m_textureLayout;
-    wgpu::Buffer m_worldConstantsBuffer;
-    wgpu::Buffer m_worldVertexBuffer;
-    wgpu::Buffer m_worldIndexBuffer;
-    uint64_t m_worldConstantsCapacity = 0;
-    uint64_t m_worldVertexCapacity = 0;
-    uint64_t m_worldIndexCapacity = 0;
-    wgpu::BindGroup m_fontGroup;
+    std::array<std::vector<std::weak_ptr<const Geometry>>, 3> m_publishedGeometry;
+    WebUIMaterialCache::Group m_fontGroup;
     std::shared_ptr<const rhi::TextureGpuView> m_fontTexture;
-    wgpu::TextureView m_fontView;
-    wgpu::Sampler m_fontSampler;
     uint64_t m_textureRevision = 0;
-    struct ScreenBuffers
-    {
-        wgpu::Buffer vertex, index, constants;
-        uint64_t vertexCapacity = 0, indexCapacity = 0, constantsCapacity = 0;
-    };
-    std::array<ScreenBuffers, 2> m_screenBuffers;
+    std::array<std::unique_ptr<rhi::BufferResource>, 3> m_drawConstants;
     std::unordered_map<uint64_t, GPUTexture> m_textures;
     std::unordered_map<std::string, std::shared_ptr<const rhi::TextureGpuView>> m_materialSamplers;
     uint64_t m_nextTextureId = 2;
@@ -187,11 +161,8 @@ class WebScreenUIRenderer final
     WorldElementSpan m_pendingWorldElement;
     bool m_worldElementOpen = false;
     bool m_ownsContext = false;
-    bool m_cacheValid = false;
     bool m_materialUsageDirty = false;
-    uint32_t m_cachedWidth = 0;
-    uint32_t m_cachedHeight = 0;
-    uint64_t m_cachedRevision = 0;
+    std::unordered_set<std::string> m_activeMaterials;
     bool m_reportedFirstDraw = false;
     bool m_fontAtlasDirty = false;
     bool m_reportedFirstWorldDraw = false;

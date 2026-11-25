@@ -2,6 +2,9 @@
 #include "WebGpuRhiDevice.h"
 
 #include <function/renderer/InxRenderStruct.h>
+#include <function/renderer/RenderWorld.h>
+#include <function/renderer/gui/UIMaterialValues.h>
+#include <function/renderer/rhi/RhiBuffer.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
 #include <function/renderer/shader/MaterialUniformLayout.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
@@ -10,7 +13,7 @@
 #include <function/resources/ShaderAsset/ShaderAsset.h>
 #include <function/resources/ShaderAsset/SlangNativeModule.h>
 #include <function/resources/ShaderAsset/SlangUIModule.h>
-#include <function/scene/Camera.h>
+#include <function/scene/SceneManager.h>
 #include <glm/gtc/matrix_inverse.hpp>
 
 #include <algorithm>
@@ -22,100 +25,127 @@ namespace infernux::web
 {
 namespace
 {
-wgpu::Buffer UniformBuffer(wgpu::Device device, uint64_t size)
+constexpr auto kGraphicsStages = rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment;
+
+std::shared_ptr<rhi::BufferResource> UniformBuffer(rhi::Device &device, uint64_t size, const void *data = nullptr)
 {
-    wgpu::BufferDescriptor descriptor;
-    descriptor.size = size;
-    descriptor.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-    return device.CreateBuffer(&descriptor);
+    rhi::BufferDesc desc;
+    desc.byteSize = size;
+    desc.usage = rhi::BufferUsageFlags::Uniform | rhi::BufferUsageFlags::TransferDestination;
+    desc.initialData = data;
+    desc.initialDataBytes = data ? size : 0;
+    const auto handle = device.CreateBuffer(desc);
+    if (!handle.IsValid())
+        throw UIShaderMaterialError("UI uniform buffer creation failed");
+    return std::make_shared<rhi::BufferResource>(device, handle, size);
 }
 
-wgpu::BindGroupLayout UniformLayout(wgpu::Device device, uint32_t binding, uint64_t size)
+rhi::BindingLayoutEntry UniformBinding(uint32_t binding, uint64_t size)
 {
-    wgpu::BindGroupLayoutEntry entry;
-    entry.binding = binding;
-    entry.visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment;
-    entry.buffer.type = wgpu::BufferBindingType::Uniform;
-    entry.buffer.minBindingSize = size;
-    wgpu::BindGroupLayoutDescriptor descriptor;
-    descriptor.entryCount = 1;
-    descriptor.entries = &entry;
-    return device.CreateBindGroupLayout(&descriptor);
+    rhi::BindingLayoutEntry entry{binding, rhi::BindingType::UniformBuffer, kGraphicsStages};
+    entry.minBufferBindingSize = size;
+    return entry;
 }
 
-wgpu::BindGroup UniformGroup(wgpu::Device device, wgpu::BindGroupLayout layout, uint32_t binding, wgpu::Buffer buffer,
-                             uint64_t size)
+WebUIMaterialCache::Group UniformGroup(rhi::Device &device, rhi::BindingLayoutHandle &layout, uint32_t binding,
+                                      const rhi::BufferResource &buffer)
 {
-    wgpu::BindGroupEntry entry;
-    entry.binding = binding;
-    entry.buffer = buffer;
-    entry.size = size;
-    wgpu::BindGroupDescriptor descriptor;
-    descriptor.layout = layout;
-    descriptor.entryCount = 1;
-    descriptor.entries = &entry;
-    return device.CreateBindGroup(&descriptor);
+    rhi::BindingLayoutDesc desc;
+    desc.entries[desc.entryCount++] = UniformBinding(binding, buffer.GetByteSize());
+    layout = device.CreateBindingLayout(desc);
+    rhi::BindGroupDesc group;
+    group.layout = layout;
+    group.buffers[group.bufferCount++] = {binding, rhi::BindingType::UniformBuffer, buffer.GetBuffer(), 0,
+                                         buffer.GetByteSize()};
+    return std::make_shared<WebUIMaterialCache::BindingGroup>(device, group);
 }
 } // namespace
 
+WebUIMaterialCache::BindingGroup::BindingGroup(rhi::Device &owner, const rhi::BindGroupDesc &desc)
+    : device(owner), handle(device.CreateBindGroup(desc))
+{
+    if (!handle.IsValid())
+        throw UIShaderMaterialError("UI resource binding failed: " + device.LastError());
+}
+
+WebUIMaterialCache::BindingGroup::~BindingGroup()
+{
+    device.Release(handle);
+}
+
 struct WebUIMaterialCache::Prepared
 {
+    struct Program
+    {
+        explicit Program(rhi::Device &owner) : device(owner) {}
+        ~Program()
+        {
+            for (const auto &variant : pipelines)
+                for (auto pipeline : variant.second)
+                    device.Release(pipeline);
+            shaders.reset();
+            device.Release(rootLayout);
+        }
+
+        rhi::Device &device;
+        rhi::BindingLayoutHandle rootLayout;
+        std::unique_ptr<DeviceShaderProgram> shaders;
+        std::unordered_map<MaterialPassPipelineDescriptor, std::array<rhi::GraphicsPipelineHandle, 2>,
+                           MaterialPassPipelineDescriptorHash> pipelines;
+    };
     struct TextureField
     {
         std::string name, guid;
-        Texture texture;
+        std::shared_ptr<const rhi::TextureResource> texture;
     };
     struct Root
     {
-        wgpu::Buffer buffer;
-        wgpu::BindGroup group;
+        rhi::BufferHandle buffer;
+        Group group;
     };
-    uint64_t generation = 0, shaderVersion = 0, checkedFrame = 0;
+    uint64_t generation = 0, shaderVersion = 0;
     std::string shaderGuid;
-    std::shared_ptr<const ShaderTargetCode> code;
+    std::shared_ptr<Program> program;
     std::shared_ptr<const InxMaterial> values;
     std::vector<ShaderResourceLayout> resources;
     std::vector<TextureField> textures;
     std::vector<uint32_t> resourceTextures;
-    wgpu::Buffer uniform;
+    std::shared_ptr<rhi::BufferResource> uniform;
     uint64_t uniformBytes = 0, rootBytes = 0;
-    wgpu::BindGroupLayout layout;
-    std::unordered_map<MaterialPassPipelineDescriptor, std::array<wgpu::RenderPipeline, 2>, MaterialPassPipelineDescriptorHash> pipelines;
     std::array<Root, 3> roots;
-    bool texturesReady = false, world = false;
+    bool world = false;
 };
 
 WebUIMaterialCache::WebUIMaterialCache() = default;
-WebUIMaterialCache::~WebUIMaterialCache() = default;
-
-void WebUIMaterialCache::Initialize(wgpu::Device device, wgpu::Queue queue, TextureResolver textures)
+WebUIMaterialCache::~WebUIMaterialCache()
 {
-    m_device = device;
-    m_queue = queue;
+    if (m_rhi) {
+        m_prepared.clear();
+        m_defaults = {};
+        m_cameraGroup.reset();
+        m_globalsGroup.reset();
+        for (auto layout : m_sharedLayouts)
+            m_rhi->Release(layout);
+    }
+}
+
+void WebUIMaterialCache::Initialize(WebGpuRhiDevice &rhi, TextureResolver textures)
+{
+    m_rhi = &rhi;
     m_textures = std::move(textures);
-    m_cameraBuffer = UniformBuffer(device, sizeof(UniformBufferObject));
-    m_globalsBuffer = UniformBuffer(device, sizeof(EngineGlobalsUBO));
-    m_cameraLayout = UniformLayout(device, 5, sizeof(UniformBufferObject));
-    m_globalsLayout = UniformLayout(device, 0, sizeof(EngineGlobalsUBO));
-    m_cameraGroup = UniformGroup(device, m_cameraLayout, 5, m_cameraBuffer, sizeof(UniformBufferObject));
-    m_globalsGroup = UniformGroup(device, m_globalsLayout, 0, m_globalsBuffer, sizeof(EngineGlobalsUBO));
-    std::array<wgpu::BindGroupLayoutEntry, 2> images{};
-    images[0].binding = 0;
-    images[0].visibility = wgpu::ShaderStage::Fragment;
-    images[0].texture.sampleType = wgpu::TextureSampleType::Float;
-    images[0].texture.viewDimension = wgpu::TextureViewDimension::e2D;
-    images[1].binding = 1;
-    images[1].visibility = wgpu::ShaderStage::Fragment;
-    images[1].sampler.type = wgpu::SamplerBindingType::Filtering;
-    wgpu::BindGroupLayoutDescriptor descriptor;
-    descriptor.entryCount = images.size();
-    descriptor.entries = images.data();
-    m_textureLayout = device.CreateBindGroupLayout(&descriptor);
+    m_cameraBuffer = UniformBuffer(rhi, sizeof(UniformBufferObject));
+    m_globalsBuffer = UniformBuffer(rhi, sizeof(EngineGlobalsUBO));
+    m_cameraGroup = UniformGroup(rhi, m_sharedLayouts[0], 5, *m_cameraBuffer);
+    m_globalsGroup = UniformGroup(rhi, m_sharedLayouts[1], 0, *m_globalsBuffer);
+    rhi::BindingLayoutDesc images;
+    images.entries[images.entryCount++] = {0, rhi::BindingType::SampledTexture, rhi::ShaderStage::Fragment};
+    images.entries[images.entryCount++] = {1, rhi::BindingType::Sampler, rhi::ShaderStage::Fragment};
+    m_sharedLayouts[2] = rhi.CreateBindingLayout(images);
     for (size_t index = 0; index < m_defaults.size(); ++index) {
         const auto &source = index == 0 ? GetSlangScreenUIModule() : GetSlangWorldUIModule();
-        auto code = std::make_shared<const ShaderTargetCode>(CompileSlangNativeModule(source, ShaderCodeTarget::Wgsl));
-        auto prepared = std::make_unique<Prepared>();
-        PrepareProgram(*prepared, code, index != 0);
+        const auto &code = CompileSlangNativeModule(source, ShaderCodeTarget::Wgsl);
+        auto prepared = std::make_shared<Prepared>();
+        PrepareProgram(*prepared, SelectGraphicsShaderEntries(code), index != 0);
         m_defaults[index] = std::move(prepared);
     }
 }
@@ -130,100 +160,88 @@ void WebUIMaterialCache::Prune(const std::unordered_set<std::string> &activeMate
     }
 }
 
-const wgpu::BindGroupLayout &WebUIMaterialCache::GetTextureLayout() const noexcept
+WebUIMaterialCache::Group WebUIMaterialCache::CreateSampledGroup(const rhi::TextureGpuView &texture) const
 {
-    return m_textureLayout;
+    rhi::BindGroupDesc group;
+    group.layout = m_sharedLayouts[2];
+    group.textures[group.textureCount++] = {0, rhi::BindingType::SampledTexture, texture.GetView(), {}};
+    group.textures[group.textureCount++] = {1, rhi::BindingType::Sampler, {}, texture.GetSampler()};
+    return std::make_shared<BindingGroup>(*m_rhi, group);
 }
 
 void WebUIMaterialCache::StageFrame(const EngineGlobalsUBO &frame, uint32_t width, uint32_t height)
 {
-    ++m_frame;
     m_frameGlobals = frame;
     m_frameGlobals.screenParams = glm::vec4(float(width), float(height), 1.0f / float(width), 1.0f / float(height));
-    m_queue.WriteBuffer(m_globalsBuffer, 0, &m_frameGlobals, sizeof(m_frameGlobals));
+    m_rhi->WriteBuffer(m_globalsBuffer->GetBuffer(), 0, &m_frameGlobals, sizeof(m_frameGlobals));
     UniformBufferObject viewport{};
     viewport.model = viewport.view = viewport.proj = viewport.previousViewProj = viewport.inverseViewProj =
         glm::mat4(1);
-    m_queue.WriteBuffer(m_cameraBuffer, 0, &viewport, sizeof(viewport));
+    m_rhi->WriteBuffer(m_cameraBuffer->GetBuffer(), 0, &viewport, sizeof(viewport));
 }
 
-void WebUIMaterialCache::StageCamera(Camera &camera)
+void WebUIMaterialCache::StageCamera(const RenderViewData &camera)
 {
     UniformBufferObject view{};
     view.model = glm::mat4(1);
-    view.view = camera.GetViewMatrix();
-    view.proj = camera.GetProjectionMatrix();
-    view.previousViewProj = camera.GetViewProjectionMatrix();
+    view.view = camera.view;
+    view.proj = camera.projection;
+    view.previousViewProj = camera.viewProjection;
     view.inverseViewProj = glm::inverse(view.previousViewProj);
-    const float nearClip = camera.GetNearClip(), farClip = camera.GetFarClip();
+    const float nearClip = camera.nearClip, farClip = camera.farClip;
     view.projectionParams = glm::vec4(nearClip, farClip, 1.0f / farClip, nearClip / farClip);
     view.zBufferParams = depth::LinearizationParams(nearClip, farClip);
     auto globals = m_frameGlobals;
-    globals.worldSpaceCameraPos = glm::vec4(glm::vec3(glm::inverse(view.view)[3]), 1);
+    globals.worldSpaceCameraPos = glm::vec4(camera.position, 1);
     globals.projectionParams = view.projectionParams;
     globals.zBufferParams = view.zBufferParams;
-    globals.viewOptions = MakeViewOptions(camera.GetDithering(), camera.GetStopNaNs(), false);
-    m_queue.WriteBuffer(m_cameraBuffer, 0, &view, sizeof(view));
-    m_queue.WriteBuffer(m_globalsBuffer, 0, &globals, sizeof(globals));
+    globals.viewOptions = MakeViewOptions(camera.dithering, camera.stopNaNs, false);
+    m_rhi->WriteBuffer(m_cameraBuffer->GetBuffer(), 0, &view, sizeof(view));
+    m_rhi->WriteBuffer(m_globalsBuffer->GetBuffer(), 0, &globals, sizeof(globals));
 }
 
-void WebUIMaterialCache::PrepareProgram(Prepared &result, const std::shared_ptr<const ShaderTargetCode> &code,
+void WebUIMaterialCache::PrepareProgram(Prepared &result, const std::vector<ShaderStageSelection> &stages,
                                         bool world)
 {
-    result.code = code;
     result.world = world;
-    std::vector<ShaderStageSelection> stages;
-    for (uint32_t index = 0; index < code->entries.size(); ++index)
-        stages.push_back({*code, index});
     const auto linked = LinkShaderStages(stages);
     result.rootBytes = linked.rootConstants->byteSize;
-    std::vector<wgpu::BindGroupLayoutEntry> entries;
+    rhi::BindingLayoutDesc layout;
     for (const auto &resource : linked.resources) {
         if (resource.set != 0 || resource.binding.binding == rhi::RootConstantBinding)
             continue;
-        result.resources.push_back(resource);
-        wgpu::BindGroupLayoutEntry entry;
-        entry.binding = resource.binding.binding;
-        entry.visibility = wgpu::ShaderStage::None;
-        if (rhi::HasShaderStage(resource.binding.visibility, rhi::ShaderStage::Vertex))
-            entry.visibility |= wgpu::ShaderStage::Vertex;
-        if (rhi::HasShaderStage(resource.binding.visibility, rhi::ShaderStage::Fragment))
-            entry.visibility |= wgpu::ShaderStage::Fragment;
-        switch (resource.binding.type) {
+        auto entry = resource.binding;
+        switch (entry.type) {
         case rhi::BindingType::UniformBuffer:
-            entry.buffer.type = wgpu::BufferBindingType::Uniform;
-            entry.buffer.minBindingSize = resource.value.byteSize;
+            entry.minBufferBindingSize = resource.value.byteSize;
             result.uniformBytes = (resource.value.byteSize + 15u) & ~uint64_t{15u};
             break;
         case rhi::BindingType::SampledTexture:
-            entry.texture.sampleType = wgpu::TextureSampleType::Float;
-            entry.texture.viewDimension = wgpu::TextureViewDimension::e2D;
-            break;
         case rhi::BindingType::Sampler:
-            entry.sampler.type = wgpu::SamplerBindingType::Filtering;
             break;
         default:
             throw UIShaderMaterialError("Unsupported compiled UI material resource: " + resource.name);
         }
-        entries.push_back(entry);
+        result.resources.push_back(resource);
+        if (layout.entryCount + 1 >= layout.entries.size())
+            throw UIShaderMaterialError("UI material exceeds the root layout binding capacity");
+        layout.entries[layout.entryCount++] = entry;
     }
-    wgpu::BindGroupLayoutEntry root;
-    root.binding = rhi::RootConstantBinding;
-    root.visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment;
-    root.buffer.type = wgpu::BufferBindingType::Uniform;
-    root.buffer.hasDynamicOffset = true;
-    root.buffer.minBindingSize = result.rootBytes;
-    entries.push_back(root);
-    wgpu::BindGroupLayoutDescriptor descriptor;
-    descriptor.entryCount = entries.size();
-    descriptor.entries = entries.data();
-    result.layout = m_device.CreateBindGroupLayout(&descriptor);
+    layout.entries[layout.entryCount++] = UniformBinding(rhi::RootConstantBinding, result.rootBytes);
+    auto program = std::make_shared<Prepared::Program>(*m_rhi);
+    program->rootLayout = m_rhi->CreateBindingLayout(layout, rhi::RootConstantBinding);
+    if (!program->rootLayout.IsValid())
+        throw UIShaderMaterialError("UI root binding layout creation failed: " + m_rhi->LastError());
+    program->shaders = std::make_unique<DeviceShaderProgram>(
+        *m_rhi, stages, std::vector<rhi::BindingLayoutHandle>{program->rootLayout, m_sharedLayouts[0],
+                                                           m_sharedLayouts[1], m_sharedLayouts[2]});
+    result.program = std::move(program);
 }
 
-WebUIMaterialCache::Prepared &WebUIMaterialCache::Resolve(const UIShaderMaterialBinding &binding, bool world)
+WebUIMaterialCache::Material WebUIMaterialCache::Resolve(const UIShaderMaterialBinding &binding, bool world)
 {
     if (binding.materialGuid.empty())
-        return *m_defaults[world ? 1 : 0];
+        return m_defaults[world ? 1 : 0];
     auto &registry = AssetRegistry::Instance();
     const auto material = registry.GetAsset<InxMaterial>(binding.materialGuid);
     if (!material || material->IsDeleted() || material->GetVersion() != binding.generation)
@@ -236,11 +254,11 @@ WebUIMaterialCache::Prepared &WebUIMaterialCache::Resolve(const UIShaderMaterial
             throw ShaderProgramDomainMismatch(world ? ShaderProgramDomain::WorldUI : ShaderProgramDomain::ScreenUI,
                                               cached->world ? ShaderProgramDomain::WorldUI
                                                             : ShaderProgramDomain::ScreenUI);
-        return *cached;
+        return cached;
     }
     const auto &reference = material->GetFragShaderReference();
     if (reference.guid.empty() && reference.shaderId.empty())
-        return *m_defaults[world ? 1 : 0];
+        return m_defaults[world ? 1 : 0];
     auto *database = registry.GetAssetDatabase();
     const auto path = reference.guid.empty() ? database->FindShaderPathById(reference.shaderId, "fragment")
                                              : database->GetPathFromGuid(reference.guid);
@@ -249,7 +267,7 @@ WebUIMaterialCache::Prepared &WebUIMaterialCache::Resolve(const UIShaderMaterial
     if (!shader)
         throw UIShaderMaterialError("UI fragment asset is unavailable: " + path);
     if (shader->programDomain != ShaderProgramDomain::ScreenUI && shader->programDomain != ShaderProgramDomain::WorldUI)
-        return *m_defaults[world ? 1 : 0]; // Ordinary material supplies the shared UI tint/texture contract.
+        return m_defaults[world ? 1 : 0]; // Ordinary material supplies the shared UI tint/texture contract.
     const auto expected = world ? ShaderProgramDomain::WorldUI : ShaderProgramDomain::ScreenUI;
     if (shader->programDomain != expected)
         throw ShaderProgramDomainMismatch(expected, *shader->programDomain);
@@ -257,13 +275,13 @@ WebUIMaterialCache::Prepared &WebUIMaterialCache::Resolve(const UIShaderMaterial
         throw UIShaderMaterialError("UI geometry belongs to its producer; remove the material vertex selection");
     const auto stages =
         SelectMaterialShaderEntries(*shader->materialProgram, ShaderCompileTarget::Forward, ShaderCodeTarget::Wgsl);
-    auto next = std::make_unique<Prepared>();
-    PrepareProgram(*next, std::shared_ptr<const ShaderTargetCode>(shader->program, &stages.front().program), world);
+    auto next = std::make_shared<Prepared>();
+    PrepareProgram(*next, stages, world);
     next->generation = binding.generation;
     next->shaderGuid = shaderGuid;
     next->shaderVersion = registry.GetAssetVersion(shaderGuid);
     auto values = std::make_shared<InxMaterial>(*material);
-    values->SynchronizeShaderPropertyDefaults(*shader->materialProgram);
+    PrepareUIMaterialValues(*values, *shader->materialProgram);
     next->values = values;
     if (next->uniformBytes) {
         std::vector<std::byte> bytes(next->uniformBytes);
@@ -272,8 +290,7 @@ WebUIMaterialCache::Prepared &WebUIMaterialCache::Resolve(const UIShaderMaterial
                 continue;
             MaterialUniformLayout(resource.value.fields).Write(bytes.data(), *values);
         }
-        next->uniform = UniformBuffer(m_device, next->uniformBytes);
-        m_queue.WriteBuffer(next->uniform, 0, bytes.data(), bytes.size());
+        next->uniform = UniformBuffer(*m_rhi, bytes.size(), bytes.data());
     }
     next->resourceTextures.resize(next->resources.size());
     std::unordered_map<std::string, uint32_t> textureIndices;
@@ -283,166 +300,97 @@ WebUIMaterialCache::Prepared &WebUIMaterialCache::Resolve(const UIShaderMaterial
             continue;
         const auto [texture, inserted] =
             textureIndices.emplace(resource.name, static_cast<uint32_t>(next->textures.size()));
-        if (inserted) {
-            const auto &selected = std::get<std::string>(values->GetProperty(resource.name)->value);
-            next->textures.push_back(
-                {resource.name,
-                 selected.empty() ? std::string(values->GetTextureDefault(resource.name)) : selected,
-                 {}});
-        }
+        if (inserted)
+            next->textures.push_back({resource.name, ResolveUIMaterialTextureGuid(*values, resource.name), {}});
         next->resourceTextures[index] = texture->second;
     }
     const auto accepted = m_prepared.insert_or_assign(binding.materialGuid, std::move(next));
-    return *accepted.first->second;
+    return accepted.first->second;
 }
 
-wgpu::RenderPipeline WebUIMaterialCache::CreatePipeline(const Prepared &prepared, bool world, bool alwaysOnTop,
-                                                     const MaterialPassPipelineDescriptor &target)
+rhi::GraphicsPipelineHandle WebUIMaterialCache::CreatePipeline(const Prepared &prepared, bool world,
+                                                                bool alwaysOnTop,
+                                                                const MaterialPassPipelineDescriptor &target)
 {
-    const auto entry = [&](rhi::ShaderStage stage) -> const ShaderEntryPointCode & {
-        return *std::find_if(prepared.code->entries.begin(), prepared.code->entries.end(),
-                             [stage](const auto &value) { return value.stage == stage; });
-    };
-    const auto module = [&](const ShaderEntryPointCode &code) {
-        wgpu::ShaderSourceWGSL source;
-        source.code = wgpu::StringView(code.code.data(), code.code.size());
-        wgpu::ShaderModuleDescriptor descriptor;
-        descriptor.nextInChain = &source;
-        return m_device.CreateShaderModule(&descriptor);
-    };
-    const auto &vertex = entry(rhi::ShaderStage::Vertex), &fragment = entry(rhi::ShaderStage::Fragment);
-    std::array<wgpu::VertexAttribute, 7> attributes{};
-    const auto attribute = [&](size_t index, wgpu::VertexFormat format, uint64_t offset) {
-        attributes[index].shaderLocation = static_cast<uint32_t>(index);
-        attributes[index].format = format;
-        attributes[index].offset = offset;
-    };
-    if (world) {
-        attribute(0, wgpu::VertexFormat::Float32x3, offsetof(UIWorldVertex, position));
-        attribute(1, wgpu::VertexFormat::Float32x2, offsetof(UIWorldVertex, uv));
-        attribute(2, wgpu::VertexFormat::Float32x4, offsetof(UIWorldVertex, color));
-        attribute(3, wgpu::VertexFormat::Float32x2, offsetof(UIWorldVertex, localPosition));
-        attribute(4, wgpu::VertexFormat::Float32x3, offsetof(UIWorldVertex, anchor));
-        attribute(5, wgpu::VertexFormat::Float32x3, offsetof(UIWorldVertex, localOffset));
-        attribute(6, wgpu::VertexFormat::Float32, offsetof(UIWorldVertex, policy));
-    } else {
-        attribute(0, wgpu::VertexFormat::Float32x2, offsetof(UIQuadVertex, position));
-        attribute(1, wgpu::VertexFormat::Float32x2, offsetof(UIQuadVertex, uv));
-        attribute(2, wgpu::VertexFormat::Float32x4, offsetof(UIQuadVertex, color));
-    }
-    wgpu::VertexBufferLayout vertices;
-    vertices.arrayStride = world ? sizeof(UIWorldVertex) : sizeof(UIQuadVertex);
-    vertices.stepMode = wgpu::VertexStepMode::Vertex;
-    vertices.attributeCount = world ? 7 : 3;
-    vertices.attributes = attributes.data();
-    wgpu::BlendState blend;
-    blend.color.srcFactor = wgpu::BlendFactor::SrcAlpha;
-    blend.color.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
-    blend.alpha.srcFactor = wgpu::BlendFactor::One;
-    blend.alpha.dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha;
-    wgpu::ColorTargetState color;
-    color.format = WebGpuRhiDevice::NativeFormat(target.colorFormats.at(0));
-    color.blend = &blend;
-    color.writeMask = wgpu::ColorWriteMask::All;
-    wgpu::FragmentState fragmentState;
-    fragmentState.module = module(fragment);
-    fragmentState.entryPoint = fragment.name.c_str();
-    fragmentState.targetCount = 1;
-    fragmentState.targets = &color;
-    const std::array<wgpu::BindGroupLayout, 4> layouts{prepared.layout, m_cameraLayout, m_globalsLayout,
-                                                       m_textureLayout};
-    wgpu::PipelineLayoutDescriptor layout;
-    layout.bindGroupLayoutCount = layouts.size();
-    layout.bindGroupLayouts = layouts.data();
-    wgpu::DepthStencilState depth;
-    depth.format = WebGpuRhiDevice::NativeFormat(target.depthFormat);
-    depth.depthWriteEnabled = wgpu::OptionalBool::False;
-    depth.depthCompare = !world || alwaysOnTop ? wgpu::CompareFunction::Always : wgpu::CompareFunction::GreaterEqual;
-    wgpu::RenderPipelineDescriptor descriptor;
-    descriptor.layout = m_device.CreatePipelineLayout(&layout);
-    descriptor.vertex.module = module(vertex);
-    descriptor.vertex.entryPoint = vertex.name.c_str();
-    descriptor.vertex.bufferCount = 1;
-    descriptor.vertex.buffers = &vertices;
-    descriptor.fragment = &fragmentState;
-    descriptor.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
-    descriptor.primitive.cullMode = wgpu::CullMode::None;
-    descriptor.multisample.count = static_cast<uint32_t>(target.samples);
-    descriptor.depthStencil = target.depthFormat != rhi::PixelFormat::Undefined ? &depth : nullptr;
-    return m_device.CreateRenderPipeline(&descriptor);
+    auto desc = DescribeUIRasterPipeline(target.RenderingSignature(), world, alwaysOnTop);
+    prepared.program->shaders->Apply(desc);
+    // The dynamic uniform range is already in the imported layout. The
+    // generic encoder's push emission would allocate a second uniform.
+    desc.pushConstantBytes = 0;
+    desc.pushConstantStages = rhi::ShaderStage::None;
+    desc.bindingLayouts = {prepared.program->rootLayout, m_sharedLayouts[0], m_sharedLayouts[1], m_sharedLayouts[2]};
+    desc.bindingLayoutCount = 4;
+    const auto pipeline = m_rhi->CreateGraphicsPipeline(desc);
+    if (!pipeline.IsValid())
+        throw UIShaderMaterialError("WebGPU failed to create the reflected UI pipeline: " + m_rhi->LastError());
+    return pipeline;
 }
 
-bool WebUIMaterialCache::RefreshTextures(Prepared &prepared)
+WebUIMaterialCache::Material WebUIMaterialCache::Capture(const UIShaderMaterialBinding &binding, bool world)
 {
-    if (prepared.checkedFrame == m_frame)
-        return prepared.texturesReady;
-    prepared.checkedFrame = m_frame;
-    prepared.texturesReady = true;
-    for (auto &field : prepared.textures) {
-        const auto texture = m_textures(field.guid, prepared.values->GetTextureSampler(field.name));
-        if (!texture.view || !texture.sampler) {
-            prepared.texturesReady = false;
-            continue;
-        }
-        if (field.texture.view.Get() != texture.view.Get() || field.texture.sampler.Get() != texture.sampler.Get()) {
-            field.texture = texture;
-            prepared.roots = {};
+    auto prepared = Resolve(binding, world);
+    Material updated;
+    auto &scene = SceneManager::Instance();
+    scene.ObservePresentationAsset(binding.materialGuid);
+    scene.ObservePresentationAsset(prepared->shaderGuid);
+    for (size_t index = 0; index < prepared->textures.size(); ++index) {
+        const auto &field = prepared->textures[index];
+        scene.ObservePresentationAsset(field.guid);
+        auto texture = m_textures(field.guid, prepared->values->GetTextureSampler(field.name));
+        if (!texture)
+            return {};
+        if (field.texture != texture) {
+            if (!updated) {
+                updated = std::make_shared<Prepared>(*prepared);
+                updated->roots = {};
+            }
+            updated->textures[index].texture = std::move(texture);
         }
     }
-    return prepared.texturesReady;
+    if (!updated)
+        return prepared;
+    m_prepared.insert_or_assign(binding.materialGuid, updated);
+    return updated;
 }
 
-wgpu::BindGroup WebUIMaterialCache::RootGroup(Prepared &prepared, const wgpu::Buffer &constants, uint32_t rootOwner)
+rhi::BindGroupHandle WebUIMaterialCache::RootGroup(Prepared &prepared, rhi::BufferHandle constants, uint32_t rootOwner)
 {
     auto &root = prepared.roots[rootOwner];
-    if (root.buffer.Get() == constants.Get() && root.group)
-        return root.group;
-    std::vector<wgpu::BindGroupEntry> entries;
+    if (root.buffer == constants && root.group)
+        return root.group->handle;
+    rhi::BindGroupDesc group;
+    group.layout = prepared.program->rootLayout;
     for (size_t index = 0; index < prepared.resources.size(); ++index) {
         const auto &resource = prepared.resources[index];
-        wgpu::BindGroupEntry entry;
-        entry.binding = resource.binding.binding;
-        if (resource.binding.type == rhi::BindingType::UniformBuffer) {
-            entry.buffer = prepared.uniform;
-            entry.size = prepared.uniformBytes;
+        const auto &binding = resource.binding;
+        if (binding.type == rhi::BindingType::UniformBuffer) {
+            group.buffers[group.bufferCount++] = {binding.binding, binding.type, prepared.uniform->GetBuffer(),
+                                                 0, prepared.uniform->GetByteSize()};
         } else {
             const auto &texture = prepared.textures[prepared.resourceTextures[index]].texture;
-            if (resource.binding.type == rhi::BindingType::SampledTexture)
-                entry.textureView = texture.view;
-            else
-                entry.sampler = texture.sampler;
+            group.textures[group.textureCount++] = {binding.binding, binding.type, texture->GetView(),
+                                                   texture->GetSampler(), binding.depthRead};
         }
-        entries.push_back(entry);
     }
-    wgpu::BindGroupEntry values;
-    values.binding = rhi::RootConstantBinding;
-    values.buffer = constants;
-    values.size = prepared.rootBytes;
-    entries.push_back(values);
-    wgpu::BindGroupDescriptor descriptor;
-    descriptor.layout = prepared.layout;
-    descriptor.entryCount = entries.size();
-    descriptor.entries = entries.data();
-    root.buffer = constants;
-    root.group = m_device.CreateBindGroup(&descriptor);
-    return root.group;
+    group.buffers[group.bufferCount++] = {rhi::RootConstantBinding, rhi::BindingType::UniformBuffer, constants,
+                                         0, prepared.rootBytes};
+    root = {constants, std::make_shared<BindingGroup>(*m_rhi, group)};
+    return root.group->handle;
 }
 
-bool WebUIMaterialCache::Bind(wgpu::RenderPassEncoder pass, const UIShaderMaterialBinding &binding, bool world,
-                              bool alwaysOnTop, const wgpu::Buffer &constants, uint32_t rootOwner,
-                              uint32_t dynamicOffset, const MaterialPassPipelineDescriptor &target)
+void WebUIMaterialCache::Bind(rhi::GraphicsCommandEncoder commands, Prepared &prepared, bool alwaysOnTop,
+                              rhi::BufferHandle constants, uint32_t rootOwner,
+                              uint32_t dynamicOffset, const MaterialPassPipelineDescriptor &target,
+                              rhi::BindGroupHandle texture)
 {
-    auto &prepared = Resolve(binding, world);
-    if (!RefreshTextures(prepared))
-        return false;
-    auto &pipeline = prepared.pipelines[target][alwaysOnTop ? 1 : 0];
-    if (!pipeline)
-        pipeline = CreatePipeline(prepared, world, alwaysOnTop, target);
-    pass.SetPipeline(pipeline);
-    pass.SetBindGroup(0, RootGroup(prepared, constants, rootOwner), 1, &dynamicOffset);
-    pass.SetBindGroup(1, m_cameraGroup);
-    pass.SetBindGroup(2, m_globalsGroup);
-    return true;
+    auto &pipeline = prepared.program->pipelines[target][alwaysOnTop ? 1 : 0];
+    if (!pipeline.IsValid())
+        pipeline = CreatePipeline(prepared, prepared.world, alwaysOnTop, target);
+    commands.BindPipeline(pipeline);
+    commands.BindGroup(pipeline, 0, RootGroup(prepared, constants, rootOwner), dynamicOffset);
+    commands.BindGroup(pipeline, 1, m_cameraGroup->handle);
+    commands.BindGroup(pipeline, 2, m_globalsGroup->handle);
+    commands.BindGroup(pipeline, 3, texture);
 }
 
 } // namespace infernux::web

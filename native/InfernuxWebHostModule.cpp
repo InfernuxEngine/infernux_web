@@ -22,6 +22,7 @@
 #include <core/config/EngineConfig.h>
 #include <function/audio/AudioClipLoader.h>
 #include <function/renderer/gui/InxTextGeometry.h>
+#include <function/renderer/ScriptableRenderContext.h>
 #include <function/renderer/particle/ParticleGpuPublicationStatus.h>
 #include <function/resources/AssetDatabase/AssetDatabase.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
@@ -566,14 +567,50 @@ PyObject *ScreenUIBeginFrame(PyObject *, PyObject *arguments)
     Py_RETURN_NONE;
 }
 
-PyObject *ScreenUIBeginFrameCached(PyObject *, PyObject *arguments)
+PyObject *ScreenUITextureRevision(PyObject *, PyObject *)
 {
-    unsigned int width = 0;
-    unsigned int height = 0;
-    unsigned long long revision = 0;
-    if (!PyArg_ParseTuple(arguments, "IIK:screen_ui_begin_frame_cached", &width, &height, &revision))
+    return PyLong_FromUnsignedLongLong(g_screenUIRenderer->TextureRevision());
+}
+
+PyObject *ScreenUICaptureCompleted(PyObject *, PyObject *arguments)
+{
+#if defined(INFERNUX_WEB_ENGINE_RUNTIME)
+    PyObject *value = nullptr, *retained = nullptr;
+    if (!PyArg_ParseTuple(arguments, "OO:screen_ui_capture_completed", &value, &retained))
         return nullptr;
-    return PyBool_FromLong(g_screenUIRenderer && g_screenUIRenderer->BeginFrameCached(width, height, revision));
+    try {
+        using Commands = infernux::web::WebScreenUIRenderer::Commands;
+        constexpr const char *commandType = "infernux.WebUICommands";
+        auto &context = pybind11::cast<infernux::ScriptableRenderContext &>(pybind11::handle(value));
+        Commands commands;
+        if (retained != Py_None) {
+            const auto *stored = static_cast<const Commands *>(PyCapsule_GetPointer(retained, commandType));
+            if (!stored)
+                return nullptr;
+            commands = *stored;
+        } else {
+            commands = g_screenUIRenderer->RecordCommands();
+        }
+        auto snapshot = g_screenUIRenderer->CaptureCommands(context.CapturePlan()->world, commands);
+        if (!snapshot)
+            Py_RETURN_NONE;
+        context.SetScreenUISnapshot(std::move(snapshot));
+        if (retained != Py_None)
+            return Py_NewRef(retained);
+        auto owned = std::make_unique<Commands>(std::move(commands));
+        auto *result = PyCapsule_New(owned.get(), commandType, [](PyObject *capsule) {
+            delete static_cast<Commands *>(PyCapsule_GetPointer(capsule, "infernux.WebUICommands"));
+        });
+        if (result)
+            owned.release();
+        return result;
+    } catch (const std::exception &error) {
+        PyErr_SetString(PyExc_RuntimeError, error.what());
+        return nullptr;
+    }
+#else
+    Py_RETURN_NONE;
+#endif
 }
 
 PyObject *ScreenUISetMaterialBinding(PyObject *, PyObject *arguments)
@@ -857,13 +894,10 @@ PyObject *ScreenUISetDefaultFont(PyObject *, PyObject *arguments)
     const char *cjkPath = nullptr;
     if (!PyArg_ParseTuple(arguments, "ss:screen_ui_set_default_font", &path, &cjkPath))
         return nullptr;
-    ImFont *font = infernux::textlayout::LoadEngineFont(path, {cjkPath}, 18.0f);
-    if (!font) {
-        PyErr_SetString(PyExc_RuntimeError, "Web Player bundled font could not be loaded");
+    if (!g_screenUIRenderer || !g_screenUIRenderer->SetDefaultFont(path, cjkPath)) {
+        PyErr_SetString(PyExc_RuntimeError, "Web Player could not prepare the bundled font atlas");
         return nullptr;
     }
-    infernux::textlayout::SetDefaultFont(font);
-    ImGui::GetIO().FontDefault = font;
     Py_RETURN_NONE;
 }
 
@@ -909,6 +943,7 @@ PyObject *ScreenUIResolveTexture(PyObject *, PyObject *arguments)
     uint64_t publishedTexture = 0;
     try {
         const std::string guid(guidText);
+        infernux::SceneManager::Instance().ObservePresentationAsset(guid);
         auto &state = g_screenUITextures[guid];
         publishedTexture = state.textureId;
         using Result = infernux::web::WebTextureAssetLoad::Result;
@@ -1036,7 +1071,8 @@ PyMethodDef kMethods[] = {
     {"end_text_input", EndTextInput, METH_NOARGS, "End browser text input and dismiss the software keyboard."},
     {"is_text_input_active", IsTextInputActive, METH_NOARGS, "Return whether browser text input is active."},
     {"screen_ui_begin_frame", ScreenUIBeginFrame, METH_VARARGS, nullptr},
-    {"screen_ui_begin_frame_cached", ScreenUIBeginFrameCached, METH_VARARGS, nullptr},
+    {"screen_ui_capture_completed", ScreenUICaptureCompleted, METH_VARARGS, nullptr},
+    {"screen_ui_texture_revision", ScreenUITextureRevision, METH_NOARGS, nullptr},
     {"screen_ui_set_material_binding", ScreenUISetMaterialBinding, METH_VARARGS, nullptr},
     {"screen_ui_begin_world_element", ScreenUIBeginWorldElement, METH_VARARGS, nullptr},
     {"screen_ui_end_world_element", ScreenUIEndWorldElement, METH_NOARGS, nullptr},

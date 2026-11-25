@@ -206,6 +206,7 @@ class WebPlatformExporter(PlatformExporter):
                 "window_width": int(build_settings["window_width"]),
                 "window_height": int(build_settings["window_height"]),
                 "render_output": build_settings["render_output"],
+                "frame_pacing": build_settings["frame_pacing"],
             }
             default_shell = (
                 Path(__file__).resolve().parent / "templates" / "host" / "shell.html"
@@ -1193,6 +1194,7 @@ def _assemble_web_host(
         "width": presentation["window_width"],
         "height": presentation["window_height"],
         "render_output": presentation["render_output"],
+        "frame_pacing": presentation["frame_pacing"],
     }))
     script = (f"<script>{loader}</script>\n"
               f'<script src="infernux-player.{revision}.js"></script>')

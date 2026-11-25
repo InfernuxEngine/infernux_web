@@ -160,8 +160,9 @@ WebGpuComputeQueue::~WebGpuComputeQueue()
     // Callbacks retain accepted resources independently of the queue wrapper.
     // Normal engine shutdown drains first; a lost device may complete with error.
     for (const auto &pending : m_pending)
-        while (!pending->Ready())
+        while (!pending->Ready() && !m_deviceLost)
             emscripten_sleep(0);
+    FailPending();
 }
 
 rhi::SubmissionTicket WebGpuComputeQueue::Submit(const Recorder &record, rhi::ComputeSubmissionResources resources)
@@ -211,6 +212,8 @@ rhi::SubmissionTicket WebGpuComputeQueue::SubmitGraphics(const std::function<wgp
                                                         std::shared_ptr<void> retained,
                                                         std::shared_ptr<rhi::WorkCompletionReceipt> receipt)
 {
+    if (m_deviceLost || !m_failure.empty())
+        Collect();
     auto completion = std::make_shared<Completion>();
     completion->ticket = {m_device.GetDeviceId(), rhi::QueueRole::Graphics, m_submitted + 1};
     completion->resources.retained = std::move(retained);
@@ -281,25 +284,44 @@ bool WebGpuComputeQueue::IsComplete(rhi::SubmissionTicket ticket)
 
 void WebGpuComputeQueue::Collect()
 {
+    if (m_deviceLost) {
+        FailPending();
+        throw std::runtime_error("WebGPU device lost");
+    }
     while (!m_pending.empty() && m_pending.front()->Ready()) {
         const auto &completion = m_pending.front();
-        if (!completion->error.empty() || completion->status != wgpu::QueueWorkDoneStatus::Success) {
+        const bool success = completion->error.empty() && completion->status == wgpu::QueueWorkDoneStatus::Success;
+        if (completion->graphicsReceipt)
+            completion->graphicsReceipt->Resolve(success);
+        if (!success) {
             const auto *message = completion->error.empty() ? "WebGPU submission failed" : completion->error.c_str();
-            if (!completion->graphicsReceipt)
-                throw std::runtime_error(message);
-            std::fprintf(stderr, "WebGPU graphics work failed: %s\n", message);
-            completion->graphicsReceipt->failed = true;
-        } else if (completion->graphicsReceipt) {
-            completion->graphicsReceipt->complete = true;
+            if (completion->graphicsReceipt)
+                std::fprintf(stderr, "WebGPU graphics work failed: %s\n", message);
+            else if (m_failure.empty())
+                m_failure = message;
         }
         if (completion->ticket.queue == rhi::QueueRole::Compute)
             --m_pendingCompute;
         m_completed = completion->ticket.serial;
-        if (completion->resources.receipt)
+        if (success && completion->resources.receipt)
             completion->resources.receipt->complete = true;
         // Publish the completion before releasing owners with older tickets.
         m_pending.pop_front();
     }
+    if (!m_failure.empty())
+        throw std::runtime_error(m_failure);
+}
+
+void WebGpuComputeQueue::FailPending() noexcept
+{
+    for (const auto &completion : m_pending) {
+        if (completion->graphicsReceipt)
+            completion->graphicsReceipt->Resolve(false);
+        // Browser callbacks can outlive the queue's retirement of the work.
+        completion->resources = {};
+    }
+    m_pending.clear();
+    m_pendingCompute = 0;
 }
 
 bool WebGpuComputeQueue::SetProfilingEnabled(bool enabled)

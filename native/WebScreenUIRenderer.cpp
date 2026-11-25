@@ -3,8 +3,9 @@
 #include "WebSceneRenderer.h"
 #include "WebTextureUpload.h"
 #include <function/renderer/MaterialSamplerState.h>
+#include <function/renderer/RenderWorld.h>
 #include <function/renderer/TextureUploadBuilder.h>
-#include <function/scene/Camera.h>
+#include <function/renderer/rhi/RhiBuffer.h>
 
 #include "InfernuxWebHostModule.h"
 #include <function/renderer/gui/InxTextGeometry.h>
@@ -21,7 +22,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -32,6 +35,7 @@ namespace
 {
 constexpr uint64_t kFontTextureId = 1;
 constexpr float kPi = 3.14159265358979323846f;
+constexpr auto kIndexFormat = sizeof(ImDrawIdx) == 2 ? rhi::IndexFormat::Uint16 : rhi::IndexFormat::Uint32;
 
 void CommandBoundary(const ImDrawList *, const ImDrawCmd *)
 {
@@ -93,18 +97,13 @@ WebScreenUIRenderer::~WebScreenUIRenderer()
     }
 }
 
-bool WebScreenUIRenderer::Initialize(WebGpuRhiDevice &device, WebSceneRenderer &scene)
+void WebScreenUIRenderer::Initialize(WebGpuRhiDevice &device, WebSceneRenderer &scene)
 {
     m_rhi = &device;
-    m_device = device.NativeDevice();
-    m_queue = device.NativeQueue();
     m_materials = std::make_unique<WebUIMaterialCache>();
-    m_materials->Initialize(m_device, m_queue,
-                            [&scene, &device](const std::string &guid, const MaterialTextureSampler *sampler) {
-                                const auto texture = scene.ResolveSampledTexture(guid, sampler);
-                                return texture ? WebUIMaterialCache::Texture{device.GetNativeTextureView(texture->GetView()),
-                                                                            device.GetNativeSampler(texture->GetSampler())}
-                                               : WebUIMaterialCache::Texture{};
+    m_materials->Initialize(device,
+                            [&scene](const std::string &guid, const MaterialTextureSampler *sampler) {
+                                return scene.ResolveSampledTexture(guid, sampler);
                             });
     m_context = ImGui::GetCurrentContext();
     if (!m_context) {
@@ -115,20 +114,28 @@ bool WebScreenUIRenderer::Initialize(WebGpuRhiDevice &device, WebSceneRenderer &
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = {1280.0f, 720.0f};
     io.DeltaTime = 1.0f / 60.0f;
-    unsigned char *pixels = nullptr;
-    int atlasWidth = 0;
-    int atlasHeight = 0;
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &atlasWidth, &atlasHeight);
-    if (!pixels || atlasWidth < 1 || atlasHeight < 1)
+}
+
+bool WebScreenUIRenderer::SetDefaultFont(const std::string &path, const std::string &cjkPath)
+{
+    ImGui::SetCurrentContext(m_context);
+    ImFont *font = textlayout::LoadEngineFont(path, {cjkPath}, 18.0f);
+    if (!font)
+        return false;
+    textlayout::SetDefaultFont(font);
+    ImGuiIO &io = ImGui::GetIO();
+    io.FontDefault = font;
+    if (!UploadFontAtlas())
         return false;
     io.Fonts->SetTexID(static_cast<ImTextureID>(kFontTextureId));
-    ImGui::NewFrame();
-    ImGui::EndFrame();
-    m_camera = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
-    m_overlay = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
-    m_world = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
-
-    return UploadFontAtlas() && CreatePipelineAndFontAtlas();
+    if (!m_camera) {
+        ImGui::NewFrame();
+        ImGui::EndFrame();
+        m_camera = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
+        m_overlay = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
+        m_world = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
+    }
+    return true;
 }
 
 bool WebScreenUIRenderer::UploadFontAtlas()
@@ -155,49 +162,22 @@ bool WebScreenUIRenderer::UploadFontAtlas()
         return false;
     m_fontTexture =
         std::make_shared<const rhi::TextureGpuView>("ui-font-atlas", ++m_textureRevision, std::move(resource));
-    m_fontView = m_rhi->GetNativeTextureView(m_fontTexture->GetView());
-    m_fontSampler = m_rhi->GetNativeSampler(m_fontTexture->GetSampler());
+    m_fontGroup = m_materials->CreateSampledGroup(*m_fontTexture);
     m_materialSamplers.clear();
     return true;
 }
 
 bool WebScreenUIRenderer::RefreshFontAtlas()
 {
-    if (!m_fontAtlasDirty || !m_context || !m_device || !m_queue || !m_textureLayout)
+    if (!m_fontAtlasDirty)
         return true;
     ImGui::SetCurrentContext(m_context);
     if (!UploadFontAtlas())
         return false;
 
-    std::array<wgpu::BindGroupEntry, 2> groupEntries{};
-    groupEntries[0].binding = 0;
-    groupEntries[0].textureView = m_fontView;
-    groupEntries[1].binding = 1;
-    groupEntries[1].sampler = m_fontSampler;
-    wgpu::BindGroupDescriptor groupDescriptor;
-    groupDescriptor.layout = m_textureLayout;
-    groupDescriptor.entryCount = groupEntries.size();
-    groupDescriptor.entries = groupEntries.data();
-    m_fontGroup = m_device.CreateBindGroup(&groupDescriptor);
     ImGui::GetIO().Fonts->SetTexID(static_cast<ImTextureID>(kFontTextureId));
     m_fontAtlasDirty = false;
-    return static_cast<bool>(m_fontGroup);
-}
-
-bool WebScreenUIRenderer::CreatePipelineAndFontAtlas()
-{
-    m_textureLayout = m_materials->GetTextureLayout();
-    std::array<wgpu::BindGroupEntry, 2> entries{};
-    entries[0].binding = 0;
-    entries[0].textureView = m_fontView;
-    entries[1].binding = 1;
-    entries[1].sampler = m_fontSampler;
-    wgpu::BindGroupDescriptor descriptor;
-    descriptor.layout = m_textureLayout;
-    descriptor.entryCount = entries.size();
-    descriptor.entries = entries.data();
-    m_fontGroup = m_device.CreateBindGroup(&descriptor);
-    return static_cast<bool>(m_fontGroup);
+    return true;
 }
 
 void WebScreenUIRenderer::StageFrame(const EngineGlobalsUBO &frame, uint32_t width, uint32_t height)
@@ -205,29 +185,25 @@ void WebScreenUIRenderer::StageFrame(const EngineGlobalsUBO &frame, uint32_t wid
     m_materials->StageFrame(frame, width, height);
 }
 
-std::pair<wgpu::Sampler, std::string> WebScreenUIRenderer::ResolveMaterialSampler(const MaterialBinding &binding,
-                                                                                  uint64_t textureId)
+std::string WebScreenUIRenderer::ResolveMaterialSampler(const MaterialBinding &binding, uint64_t textureId)
 {
-    const auto texture = m_textures.find(textureId);
-    if (textureId != kFontTextureId && texture == m_textures.end())
-        return {};
-    const wgpu::Sampler inherited = textureId == kFontTextureId ? m_fontSampler : texture->second.sampler;
     std::string key = std::to_string(textureId);
     if (binding.materialGuid.empty())
-        return {inherited, key};
+        return key;
     const auto material = AssetRegistry::Instance().GetAsset<InxMaterial>(binding.materialGuid);
     if (!material || material->IsDeleted() || material->GetVersion() != binding.generation)
         throw std::runtime_error("UI material GUID is missing or its generation changed: " + binding.materialGuid);
     const MaterialTextureSampler *override = material->GetTextureSampler("albedo_map");
     if (!override || !override->HasOverrides())
-        return {inherited, key};
+        return key;
     key.push_back(':');
     for (const auto value : {static_cast<uint8_t>(override->minFilter), static_cast<uint8_t>(override->magFilter),
                              static_cast<uint8_t>(override->mipFilter), static_cast<uint8_t>(override->addressU),
                              static_cast<uint8_t>(override->addressV), static_cast<uint8_t>(override->addressW)})
         key.push_back(static_cast<char>('0' + value));
-    if (const auto cached = m_materialSamplers.find(key); cached != m_materialSamplers.end())
-        return {m_rhi->GetNativeSampler(cached->second->GetSampler()), key};
+    if (m_materialSamplers.count(key))
+        return key;
+    const auto texture = m_textures.find(textureId);
     const std::string filterMode = textureId == kFontTextureId ? "bilinear" : texture->second.filterMode;
     const std::string wrapMode = textureId == kFontTextureId ? "clamp" : texture->second.wrapMode;
     const int anisoLevel = textureId == kFontTextureId ? 1 : texture->second.anisoLevel;
@@ -238,9 +214,8 @@ std::pair<wgpu::Sampler, std::string> WebScreenUIRenderer::ResolveMaterialSample
     auto publication = rhi::WithTextureSampler(*m_rhi, source, descriptor);
     if (!publication)
         throw std::runtime_error("WebGPU rejected UI material texture sampler: " + binding.materialGuid);
-    const auto sampler = m_rhi->GetNativeSampler(publication->GetSampler());
     m_materialSamplers.emplace(key, std::move(publication));
-    return {sampler, key};
+    return key;
 }
 
 ImDrawList *WebScreenUIRenderer::DrawList(int list) const
@@ -267,7 +242,6 @@ void WebScreenUIRenderer::BeginFrame(uint32_t width, uint32_t height)
         if (!RefreshFontAtlas())
             throw std::runtime_error("Web UI font atlas publication failed before geometry recording");
     }
-    m_cacheValid = false;
     m_materialUsageDirty = true;
     ResetDrawList(*m_camera, width, height);
     ResetDrawList(*m_overlay, width, height);
@@ -283,38 +257,12 @@ void WebScreenUIRenderer::BeginFrame(uint32_t width, uint32_t height)
     m_worldElementOpen = false;
 }
 
-bool WebScreenUIRenderer::BeginFrameCached(uint32_t width, uint32_t height, uint64_t contentRevision)
-{
-    if (m_cacheValid && width == m_cachedWidth && height == m_cachedHeight && contentRevision == m_cachedRevision &&
-        ImGui::GetIO().Fonts->IsBuilt())
-        return true;
-    BeginFrame(width, height);
-    m_cacheValid = true;
-    m_cachedWidth = width;
-    m_cachedHeight = height;
-    m_cachedRevision = contentRevision;
-    return false;
-}
-
 void WebScreenUIRenderer::PruneUnusedMaterials()
 {
     if (!m_materialUsageDirty)
         return;
-    std::unordered_set<std::string> active;
-    for (size_t list = 0; list < m_bindingBoundaries.size(); ++list) {
-        const auto *draw = DrawList(static_cast<int>(list));
-        const auto &boundaries = m_bindingBoundaries[list];
-        size_t boundary = 0;
-        const MaterialBinding *binding = nullptr;
-        for (int index = 0; index < draw->CmdBuffer.Size; ++index) {
-            while (boundary < boundaries.size() && boundaries[boundary].commandStart <= index)
-                binding = &boundaries[boundary++].binding;
-            const auto &command = draw->CmdBuffer[index];
-            if (command.ElemCount && !command.UserCallback && binding && !binding->materialGuid.empty())
-                active.insert(binding->materialGuid);
-        }
-    }
-    m_materials->Prune(active);
+    m_materials->Prune(m_activeMaterials);
+    m_activeMaterials.clear();
     m_materialUsageDirty = false;
 }
 
@@ -515,7 +463,7 @@ std::pair<float, float> WebScreenUIRenderer::MeasureText(const std::string &text
 uint64_t WebScreenUIRenderer::UploadTexture(const TextureCpuData &source, uint64_t replaceTextureId,
                                             const std::string &filterMode, const std::string &wrapMode, int anisoLevel)
 {
-    if (!m_device || !m_queue || source.dimension != TextureDimension::Texture2D || !source.IsValid())
+    if (source.dimension != TextureDimension::Texture2D || !source.IsValid())
         return 0;
     std::optional<TextureCpuData> decoded;
     if (TextureFormatIsBlockCompressed(source.format)) {
@@ -534,31 +482,17 @@ uint64_t WebScreenUIRenderer::UploadTexture(const TextureCpuData &source, uint64
     GPUTexture gpu;
     gpu.resource = std::make_shared<const rhi::TextureGpuView>("ui:" + std::to_string(id), ++m_textureRevision,
                                                                std::move(resource));
-    gpu.view = m_rhi->GetNativeTextureView(gpu.resource->GetView());
-    gpu.sampler = m_rhi->GetNativeSampler(gpu.resource->GetSampler());
     gpu.filterMode = filterMode;
     gpu.wrapMode = wrapMode;
     gpu.anisoLevel = anisoLevel;
     gpu.mipLevels = batch.GetRequest().texture.mipLevels;
     gpu.srgb = TextureFormatIsSrgb(texture.format);
 
-    std::array<wgpu::BindGroupEntry, 2> entries{};
-    entries[0].binding = 0;
-    entries[0].textureView = gpu.view;
-    entries[1].binding = 1;
-    entries[1].sampler = gpu.sampler;
-    wgpu::BindGroupDescriptor groupDescriptor;
-    groupDescriptor.layout = m_textureLayout;
-    groupDescriptor.entryCount = entries.size();
-    groupDescriptor.entries = entries.data();
-    gpu.group = m_device.CreateBindGroup(&groupDescriptor);
-    if (!gpu.group)
-        return 0;
+    gpu.group = m_materials->CreateSampledGroup(*gpu.resource);
 
     if (replaceTextureId > kFontTextureId)
         m_materialSamplers.clear();
     m_textures.insert_or_assign(id, std::move(gpu));
-    m_cacheValid = false;
     return id;
 }
 
@@ -566,215 +500,344 @@ void WebScreenUIRenderer::ReleaseTexture(uint64_t textureId)
 {
     if (textureId <= kFontTextureId)
         return;
-    if (m_textures.erase(textureId) != 0)
-        m_cacheValid = false;
+    if (m_textures.erase(textureId))
+        ++m_textureRevision;
     m_materialSamplers.clear();
 }
 
-bool WebScreenUIRenderer::EnsureBuffer(wgpu::Buffer &buffer, uint64_t &capacity, uint64_t required,
-                                       wgpu::BufferUsage usage)
+rhi::BufferHandle WebScreenUIRenderer::PrepareConstants(int list, uint64_t required)
 {
-    if (required == 0)
-        return false;
-    if (buffer && required <= capacity)
-        return true;
-    capacity = GrowCapacity(required);
-    wgpu::BufferDescriptor descriptor;
-    descriptor.size = capacity;
-    descriptor.usage = usage | wgpu::BufferUsage::CopyDst;
-    buffer = m_device.CreateBuffer(&descriptor);
-    return static_cast<bool>(buffer);
+    auto &buffer = m_drawConstants[list];
+    if (buffer && required <= buffer->GetByteSize())
+        return buffer->GetBuffer();
+    rhi::BufferDesc desc;
+    desc.byteSize = GrowCapacity(required);
+    desc.usage = rhi::BufferUsageFlags::Uniform | rhi::BufferUsageFlags::TransferDestination;
+    const auto replacement = m_rhi->CreateBuffer(desc);
+    if (replacement.IsValid())
+        buffer = std::make_unique<rhi::BufferResource>(*m_rhi, replacement, desc.byteSize);
+    return replacement;
 }
 
-bool WebScreenUIRenderer::Render(wgpu::RenderPassEncoder pass, int list, uint32_t width, uint32_t height,
+struct WebScreenUIRenderer::CommandLists
+{
+    struct Draw
+    {
+        ImVec4 clipRect{};
+        uint32_t firstIndex = 0, indexCount = 0, baseVertex = 0, binding = 0;
+        uint64_t textureId = 0;
+    };
+
+    struct WorldDrawSpan
+    {
+        glm::vec3 anchor;
+        int commandStart, commandEnd;
+        uint32_t layer;
+        bool alwaysOnTop;
+    };
+
+    std::array<std::shared_ptr<const Geometry>, 3> geometry;
+    std::array<std::vector<Draw>, 3> draws;
+    std::array<std::vector<MaterialBinding>, 3> materials;
+    std::vector<WorldDrawSpan> worldElements;
+};
+
+struct WebScreenUIRenderer::Snapshot final : CompletedUISnapshot
+{
+    struct Draw
+    {
+        glm::vec4 tint{1};
+        float alphaClipThreshold = 0;
+        bool alphaClipEnabled = false, srgb = false;
+        WebUIMaterialCache::Material material;
+        WebUIMaterialCache::Group texture;
+    };
+
+    Snapshot(std::shared_ptr<const RenderWorldFrame> world, Commands source)
+        : CompletedUISnapshot(std::move(world)), commands(std::move(source))
+    {
+    }
+
+    Commands commands;
+    std::array<std::vector<Draw>, 3> draws;
+    std::vector<std::shared_ptr<const rhi::TextureGpuView>> textures;
+};
+
+struct WebScreenUIRenderer::Geometry
+{
+    std::vector<std::byte> vertices, indices;
+    std::unique_ptr<rhi::BufferResource> vertexBuffer, indexBuffer;
+};
+
+std::shared_ptr<const WebScreenUIRenderer::Geometry>
+WebScreenUIRenderer::PublishGeometry(int list, const void *vertices, size_t vertexBytes,
+                                     const ImDrawIdx *indices, size_t indexBytes)
+{
+    auto &published = m_publishedGeometry[list];
+    published.erase(std::remove_if(published.begin(), published.end(), [](const auto &entry) { return entry.expired(); }),
+                    published.end());
+    // Compare only geometry bytes. Each publication still captures the current materials and textures.
+    for (const auto &entry : published) {
+        auto geometry = entry.lock();
+        if (geometry && geometry->vertices.size() == vertexBytes && geometry->indices.size() == indexBytes &&
+            std::memcmp(geometry->vertices.data(), vertices, vertexBytes) == 0 &&
+            std::memcmp(geometry->indices.data(), indices, indexBytes) == 0)
+            return geometry;
+    }
+
+    const auto upload = [&](const void *data, size_t bytes, rhi::BufferUsageFlags usage) {
+        rhi::BufferDesc description;
+        description.byteSize = bytes;
+        description.usage = usage | rhi::BufferUsageFlags::TransferDestination;
+        description.initialData = data;
+        description.initialDataBytes = bytes;
+        return std::make_unique<rhi::BufferResource>(*m_rhi, m_rhi->CreateBuffer(description), bytes);
+    };
+    auto geometry = std::make_shared<Geometry>();
+    geometry->vertexBuffer = upload(vertices, vertexBytes, rhi::BufferUsageFlags::Vertex);
+    geometry->indexBuffer = upload(indices, indexBytes, rhi::BufferUsageFlags::Index);
+    if (!geometry->vertexBuffer->IsValid() || !geometry->indexBuffer->IsValid())
+        return {};
+    const auto *vertexData = static_cast<const std::byte *>(vertices);
+    const auto *indexData = reinterpret_cast<const std::byte *>(indices);
+    geometry->vertices.assign(vertexData, vertexData + vertexBytes);
+    geometry->indices.assign(indexData, indexData + indexBytes);
+    published.push_back(geometry);
+    return geometry;
+}
+
+std::shared_ptr<const WebScreenUIRenderer::Geometry>
+WebScreenUIRenderer::CaptureGeometry(int list, const ImDrawList &source)
+{
+    const ImDrawIdx *indices = source.IdxBuffer.Data;
+    std::vector<ImDrawIdx> paddedIndices;
+    size_t indexBytes = static_cast<size_t>(source.IdxBuffer.Size) * sizeof(ImDrawIdx);
+    // WebGPU writes whole four-byte words, even with 16-bit indices.
+    if (indexBytes % 4 != 0) {
+        paddedIndices.assign(source.IdxBuffer.begin(), source.IdxBuffer.end());
+        paddedIndices.push_back(0);
+        indices = paddedIndices.data();
+        indexBytes += sizeof(ImDrawIdx);
+    }
+    const auto vertexCount = static_cast<size_t>(source.VtxBuffer.Size);
+    if (list != 2) {
+        std::vector<GPUVertex> vertices(vertexCount);
+        for (size_t index = 0; index < vertexCount; ++index) {
+            const auto &vertex = source.VtxBuffer.Data[index];
+            const auto color = ImGui::ColorConvertU32ToFloat4(vertex.col);
+            vertices[index] = {{vertex.pos.x, vertex.pos.y}, {vertex.uv.x, vertex.uv.y},
+                               {color.x, color.y, color.z, color.w}};
+        }
+        return PublishGeometry(list, vertices.data(), vertices.size() * sizeof(GPUVertex), indices, indexBytes);
+    }
+
+    std::vector<WorldVertex> vertices(vertexCount);
+    for (const auto &span : m_worldElements) {
+        const glm::vec3 anchor = glm::vec3(span.localToWorld[3]);
+        const float policy = static_cast<float>((span.billboard ? 1 : 0) | (span.constantScreenSize ? 2 : 0));
+        for (int index = span.vertexStart; index < span.vertexEnd; ++index) {
+            const auto &vertex = source.VtxBuffer[index];
+            const float x = (vertex.pos.x - span.pivotX) * 0.01f;
+            const float y = (span.pivotY - vertex.pos.y) * 0.01f;
+            const float z = span.vertexDepths[static_cast<size_t>(index - span.vertexStart)] * 0.01f;
+            const glm::vec3 position = glm::vec3(span.localToWorld * glm::vec4(x, y, z, 1.0f));
+            const auto color = ImGui::ColorConvertU32ToFloat4(vertex.col);
+            vertices[static_cast<size_t>(index)] = {{position.x, position.y, position.z},
+                                                   {vertex.uv.x, vertex.uv.y}, {color.x, color.y, color.z, color.w},
+                                                   {vertex.pos.x, vertex.pos.y}, {anchor.x, anchor.y, anchor.z},
+                                                   {x, y, z}, policy};
+        }
+    }
+    return PublishGeometry(list, vertices.data(), vertices.size() * sizeof(WorldVertex), indices, indexBytes);
+}
+
+WebScreenUIRenderer::Commands WebScreenUIRenderer::RecordCommands()
+{
+    if (!RefreshFontAtlas() || m_worldElementOpen)
+        return {};
+    auto result = std::make_shared<CommandLists>();
+    for (const auto &span : m_worldElements)
+        result->worldElements.push_back({glm::vec3(span.localToWorld[3]), span.commandStart, span.commandEnd,
+                                         span.layer, span.alwaysOnTop});
+    for (int list = 0; list < 3; ++list) {
+        const auto *source = DrawList(list);
+        if (!source || source->VtxBuffer.empty() || source->IdxBuffer.empty())
+            continue;
+        result->geometry[list] = CaptureGeometry(list, *source);
+        if (!result->geometry[list])
+            return {};
+        auto &draws = result->draws[list];
+        draws.resize(source->CmdBuffer.Size);
+        const auto &boundaries = m_bindingBoundaries[list];
+        auto &materials = result->materials[list];
+        materials.reserve(boundaries.size() + 1);
+        materials.emplace_back();
+        for (const auto &boundary : boundaries)
+            materials.push_back(boundary.binding);
+        uint32_t binding = 0;
+        for (int index = 0; index < source->CmdBuffer.Size; ++index) {
+            while (binding < boundaries.size() && boundaries[binding].commandStart <= index)
+                ++binding;
+            const auto &command = source->CmdBuffer[index];
+            if (command.ElemCount && !command.UserCallback)
+                draws[index] = {command.ClipRect, command.IdxOffset, command.ElemCount, command.VtxOffset, binding,
+                                static_cast<uint64_t>(command.GetTexID())};
+        }
+    }
+    return result;
+}
+
+CompletedUIFrame WebScreenUIRenderer::CaptureCommands(std::shared_ptr<const RenderWorldFrame> world)
+{
+    return CaptureCommands(std::move(world), RecordCommands());
+}
+
+CompletedUIFrame WebScreenUIRenderer::CaptureCommands(std::shared_ptr<const RenderWorldFrame> world, Commands source)
+{
+    if (!source)
+        return {};
+    auto snapshot = std::make_shared<Snapshot>(std::move(world), std::move(source));
+    struct SampledTexture
+    {
+        WebUIMaterialCache::Group group;
+        bool srgb = false;
+    };
+    std::unordered_map<std::string, SampledTexture> textures;
+    for (int list = 0; list < 3; ++list) {
+        const auto &draws = snapshot->commands->draws[list];
+        auto &commands = snapshot->draws[list];
+        commands.resize(draws.size());
+        std::unordered_map<std::string, WebUIMaterialCache::Material> materials;
+        for (size_t index = 0; index < draws.size(); ++index) {
+            const auto &command = draws[index];
+            if (!command.indexCount)
+                continue;
+            const auto &binding = snapshot->commands->materials[list][command.binding];
+            const auto id = command.textureId;
+            const auto found = m_textures.find(id);
+            if (id != kFontTextureId && found == m_textures.end())
+                continue;
+            auto material = materials.find(binding.materialGuid);
+            if (material == materials.end())
+                material = materials.emplace(binding.materialGuid, m_materials->Capture(binding, list == 2)).first;
+            if (!material->second)
+                return {};
+            if (!binding.materialGuid.empty())
+                m_activeMaterials.insert(binding.materialGuid);
+            const auto key = ResolveMaterialSampler(binding, id);
+            auto sampled = textures.find(key);
+            if (sampled == textures.end()) {
+                const bool font = id == kFontTextureId;
+                snapshot->textures.push_back(font ? m_fontTexture : found->second.resource);
+                auto group = font ? m_fontGroup : found->second.group;
+                if (const auto override = m_materialSamplers.find(key); override != m_materialSamplers.end()) {
+                    snapshot->textures.push_back(override->second);
+                    group = m_materials->CreateSampledGroup(*override->second);
+                }
+                sampled = textures.emplace(key, SampledTexture{std::move(group), !font && found->second.srgb}).first;
+            }
+            commands[index] = {glm::make_vec4(binding.baseColor.data()), binding.alphaClipThreshold,
+                               binding.alphaClipEnabled, sampled->second.srgb, material->second, sampled->second.group};
+        }
+    }
+    return snapshot;
+}
+
+bool WebScreenUIRenderer::Render(const CompletedUIFrame &ui, wgpu::RenderPassEncoder pass, int list,
+                                 uint32_t width, uint32_t height,
                                   const MaterialPassPipelineDescriptor &target)
 {
-    ImDrawList *draw = DrawList(list);
-    if (!pass || !draw || draw->VtxBuffer.empty() || draw->IdxBuffer.empty() || width == 0 || height == 0)
+    if (!ui)
         return false;
-    if (!RefreshFontAtlas())
+    const auto &snapshot = static_cast<const Snapshot &>(*ui);
+    const auto &geometry = snapshot.commands->geometry[list];
+    if (!pass || !geometry || width == 0 || height == 0)
         return false;
-    // Queue uploads require four-byte alignment even for 16-bit triangle indices.
-    if ((draw->IdxBuffer.Size * sizeof(ImDrawIdx)) % 4 != 0)
-        draw->IdxBuffer.push_back(0);
-    std::vector<GPUVertex> vertices(static_cast<size_t>(draw->VtxBuffer.Size));
-    for (int index = 0; index < draw->VtxBuffer.Size; ++index) {
-        const ImDrawVert &source = draw->VtxBuffer[index];
-        GPUVertex &target = vertices[static_cast<size_t>(index)];
-        target.position[0] = source.pos.x;
-        target.position[1] = source.pos.y;
-        target.uv[0] = source.uv.x;
-        target.uv[1] = source.uv.y;
-        const ImVec4 color = ImGui::ColorConvertU32ToFloat4(source.col);
-        target.color[0] = color.x;
-        target.color[1] = color.y;
-        target.color[2] = color.z;
-        target.color[3] = color.w;
-    }
-    auto &buffers = m_screenBuffers[static_cast<size_t>(list)];
-    const uint64_t vertexBytes = vertices.size() * sizeof(GPUVertex);
-    const uint64_t indexBytes = static_cast<uint64_t>(draw->IdxBuffer.Size) * sizeof(ImDrawIdx);
+    const auto &draws = snapshot.draws[list];
     constexpr uint64_t constantStride = 256;
     static_assert(sizeof(ScreenConstants) <= constantStride);
-    if (!EnsureBuffer(buffers.vertex, buffers.vertexCapacity, vertexBytes, wgpu::BufferUsage::Vertex) ||
-        !EnsureBuffer(buffers.index, buffers.indexCapacity, indexBytes, wgpu::BufferUsage::Index) ||
-        !EnsureBuffer(buffers.constants, buffers.constantsCapacity,
-                      constantStride * static_cast<uint64_t>(draw->CmdBuffer.Size), wgpu::BufferUsage::Uniform))
+    const auto buffer = PrepareConstants(list, constantStride * draws.size());
+    if (!buffer.IsValid())
         return false;
-    m_queue.WriteBuffer(buffers.vertex, 0, vertices.data(), vertexBytes);
-    m_queue.WriteBuffer(buffers.index, 0, draw->IdxBuffer.Data, indexBytes);
-    pass.SetVertexBuffer(0, buffers.vertex, 0, vertexBytes);
-    pass.SetIndexBuffer(buffers.index, sizeof(ImDrawIdx) == 2 ? wgpu::IndexFormat::Uint16 : wgpu::IndexFormat::Uint32,
-                        0, indexBytes);
-    std::unordered_map<std::string, wgpu::BindGroup> textureGroups;
-    const auto &boundaries = m_bindingBoundaries[static_cast<size_t>(list)];
-    size_t boundaryIndex = 0;
-    MaterialBinding binding;
-    for (int commandIndex = 0; commandIndex < draw->CmdBuffer.Size; ++commandIndex) {
-        while (boundaryIndex < boundaries.size() && boundaries[boundaryIndex].commandStart <= commandIndex)
-            binding = boundaries[boundaryIndex++].binding;
-        const ImDrawCmd &command = draw->CmdBuffer[commandIndex];
-        if (command.ElemCount == 0 || command.UserCallback)
+    WebGpuGraphicsCommandContext context;
+    const auto commands = m_rhi->MakeGraphicsCommandEncoder(context, pass);
+    commands.BindVertexBuffer(0, geometry->vertexBuffer->GetBuffer(), 0, geometry->vertices.size());
+    commands.BindIndexBuffer(geometry->indexBuffer->GetBuffer(), kIndexFormat, 0, geometry->indices.size());
+    for (size_t commandIndex = 0; commandIndex < draws.size(); ++commandIndex) {
+        const auto &captured = draws[commandIndex];
+        if (!captured.material || !captured.texture)
             continue;
-        const int left = std::max(0, static_cast<int>(std::floor(command.ClipRect.x)));
-        const int top = std::max(0, static_cast<int>(std::floor(command.ClipRect.y)));
-        const int right = std::min(static_cast<int>(width), static_cast<int>(std::ceil(command.ClipRect.z)));
-        const int bottom = std::min(static_cast<int>(height), static_cast<int>(std::ceil(command.ClipRect.w)));
+        const auto &command = snapshot.commands->draws[list][commandIndex];
+        const auto &clip = command.clipRect;
+        const int left = std::max(0, static_cast<int>(std::floor(clip.x)));
+        const int top = std::max(0, static_cast<int>(std::floor(clip.y)));
+        const int right = std::min(static_cast<int>(width), static_cast<int>(std::ceil(clip.z)));
+        const int bottom = std::min(static_cast<int>(height), static_cast<int>(std::ceil(clip.w)));
         if (right <= left || bottom <= top)
             continue;
-        const uint64_t textureId = static_cast<uint64_t>(command.GetTexID());
-        wgpu::TextureView textureView = m_fontView;
-        float encodeSample = 0.0f;
-        if (textureId != kFontTextureId) {
-            const auto texture = m_textures.find(textureId);
-            if (texture == m_textures.end())
-                continue;
-            textureView = texture->second.view;
-            encodeSample = list == 1 && texture->second.srgb ? 1.0f : 0.0f;
-        }
-        const auto [sampler, samplerKey] = ResolveMaterialSampler(binding, textureId);
-        auto group = textureGroups.find(samplerKey);
-        if (group == textureGroups.end()) {
-            std::array<wgpu::BindGroupEntry, 2> entries{};
-            entries[0].binding = 0;
-            entries[0].textureView = textureView;
-            entries[1].binding = 1;
-            entries[1].sampler = sampler;
-            wgpu::BindGroupDescriptor descriptor;
-            descriptor.layout = m_textureLayout;
-            descriptor.entryCount = entries.size();
-            descriptor.entries = entries.data();
-            group = textureGroups.emplace(samplerKey, m_device.CreateBindGroup(&descriptor)).first;
-        }
-        if (!group->second)
-            return false;
-        ScreenConstants constants;
-        constants.scale[0] = 2.0f / static_cast<float>(width);
-        constants.scale[1] = 2.0f / static_cast<float>(height);
-        constants.translate[0] = -1.0f;
-        constants.translate[1] = -1.0f;
-        constants.encodeSample = encodeSample;
-        constants.materialColor = glm::make_vec4(binding.baseColor.data());
-        constants.alphaClipEnabled = binding.alphaClipEnabled ? 1.0f : 0.0f;
-        constants.alphaClipThreshold = binding.alphaClipThreshold;
+        auto constants = MakeOrthoPushConstants(width, height);
+        constants.encodeSample = list == 1 && captured.srgb ? 1.0f : 0.0f;
+        constants.materialColor = {captured.tint.r, captured.tint.g, captured.tint.b, captured.tint.a};
+        constants.alphaClipEnabled = captured.alphaClipEnabled ? 1.0f : 0.0f;
+        constants.alphaClipThreshold = captured.alphaClipThreshold;
         const uint64_t offset = static_cast<uint64_t>(commandIndex) * constantStride;
-        m_queue.WriteBuffer(buffers.constants, offset, &constants, sizeof(constants));
+        m_rhi->WriteBuffer(buffer, offset, &constants, sizeof(constants));
         const uint32_t dynamicOffset = static_cast<uint32_t>(offset);
-        if (!m_materials->Bind(pass, binding, false, false, buffers.constants, uint32_t(list), dynamicOffset, target))
-            continue;
-        pass.SetBindGroup(3, group->second);
-        pass.SetScissorRect(static_cast<uint32_t>(left), static_cast<uint32_t>(top),
+        m_materials->Bind(commands, *captured.material, false, buffer, uint32_t(list), dynamicOffset, target,
+                          captured.texture->handle);
+        commands.SetScissor(static_cast<uint32_t>(left), static_cast<uint32_t>(top),
                             static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top));
-        pass.DrawIndexed(command.ElemCount, 1, command.IdxOffset, static_cast<int32_t>(command.VtxOffset), 0);
+        commands.DrawIndexed(command.indexCount, 1, command.firstIndex, static_cast<int32_t>(command.baseVertex), 0);
     }
     if (!m_reportedFirstDraw) {
-        std::printf("INFERNUX_WEB_SCREEN_UI_READY vertices=%d indices=%d\n", draw->VtxBuffer.Size,
-                    draw->IdxBuffer.Size);
+        std::printf("INFERNUX_WEB_SCREEN_UI_READY vertices=%zu indices=%zu\n",
+                    geometry->vertices.size() / sizeof(GPUVertex), geometry->indices.size() / sizeof(ImDrawIdx));
         m_reportedFirstDraw = true;
     }
     return true;
 }
 
-bool WebScreenUIRenderer::RenderWorld(wgpu::RenderPassEncoder pass, Camera &camera, uint32_t width, uint32_t height,
-                                       const MaterialPassPipelineDescriptor &target, uint32_t layerMask)
+bool WebScreenUIRenderer::RenderWorld(const CompletedUIFrame &ui, wgpu::RenderPassEncoder pass,
+                                     const RenderViewData &camera, uint32_t width,
+                                     uint32_t height, const MaterialPassPipelineDescriptor &target, uint32_t layerMask)
 {
+    if (!ui)
+        return false;
+    const auto &snapshot = static_cast<const Snapshot &>(*ui);
+    const auto &geometry = snapshot.commands->geometry[2];
+    const auto &worldElements = snapshot.commands->worldElements;
+    if (!pass || !geometry || worldElements.empty() || width == 0 || height == 0)
+        return false;
     m_materials->StageCamera(camera);
-    const auto viewProjection = camera.GetViewProjectionMatrix();
-    const auto view = camera.GetViewMatrix();
-    const auto projection = camera.GetProjectionMatrix();
-    const auto cullingMask = camera.GetCullingMask() & layerMask;
-    if (!pass || !m_world || m_worldElements.empty() || width == 0 || height == 0 || m_worldElementOpen) {
-        if (!m_reportedWorldCommandState && m_world && (m_world->VtxBuffer.Size > 0 || !m_worldElements.empty())) {
-            std::printf("INFERNUX_WEB_WORLD_UI_COMMAND_STATE spans=%zu vertices=%d indices=%d open=%d "
-                        "size=%ux%u\n",
-                        m_worldElements.size(), m_world->VtxBuffer.Size, m_world->IdxBuffer.Size,
-                        m_worldElementOpen ? 1 : 0, width, height);
-            m_reportedWorldCommandState = true;
-        }
-        return false;
-    }
-    if (!RefreshFontAtlas())
-        return false;
-
-    std::vector<WorldVertex> vertices(static_cast<size_t>(m_world->VtxBuffer.Size));
+    const auto &viewProjection = camera.viewProjection;
+    const auto &view = camera.view;
+    const auto &projection = camera.projection;
+    const auto cullingMask = camera.cullingMask & layerMask;
     const glm::mat4 cameraToWorld = glm::inverse(view);
     const glm::vec3 cameraRight = glm::normalize(glm::vec3(cameraToWorld[0]));
     const glm::vec3 cameraUp = glm::normalize(glm::vec3(cameraToWorld[1]));
     struct Draw
     {
-        const ImDrawCmd *command = nullptr;
-        MaterialBinding binding;
+        int commandIndex;
         bool top = false;
         float distance = 0.0f;
     };
     std::vector<Draw> draws;
-    const auto &boundaries = m_bindingBoundaries[2];
-    size_t boundaryIndex = 0;
-    MaterialBinding binding;
-    for (const WorldElementSpan &span : m_worldElements) {
+    for (const auto &span : worldElements) {
         if ((cullingMask & (1u << span.layer)) == 0)
             continue;
-        const glm::vec3 anchor = glm::vec3(span.localToWorld[3]);
-        for (int index = span.vertexStart; index < span.vertexEnd; ++index) {
-            const ImDrawVert &source = m_world->VtxBuffer[index];
-            WorldVertex &target = vertices[static_cast<size_t>(index)];
-            const float localX = (source.pos.x - span.pivotX) * 0.01f;
-            const float localY = (span.pivotY - source.pos.y) * 0.01f;
-            const float localZ = span.vertexDepths[static_cast<size_t>(index - span.vertexStart)] * 0.01f;
-            const glm::vec3 position = glm::vec3(span.localToWorld * glm::vec4(localX, localY, localZ, 1.0f));
-            const ImVec4 color = ImGui::ColorConvertU32ToFloat4(source.col);
-            target.position[0] = position.x;
-            target.position[1] = position.y;
-            target.position[2] = position.z;
-            target.uv[0] = source.uv.x;
-            target.uv[1] = source.uv.y;
-            target.color[0] = color.x;
-            target.color[1] = color.y;
-            target.color[2] = color.z;
-            target.color[3] = color.w;
-            target.localPosition[0] = source.pos.x;
-            target.localPosition[1] = source.pos.y;
-            target.anchor[0] = anchor.x;
-            target.anchor[1] = anchor.y;
-            target.anchor[2] = anchor.z;
-            target.localOffset[0] = localX;
-            target.localOffset[1] = localY;
-            target.localOffset[2] = localZ;
-            target.policy = static_cast<float>((span.billboard ? 1 : 0) | (span.constantScreenSize ? 2 : 0));
-        }
-        const glm::vec4 viewAnchor = view * glm::vec4(anchor, 1.0f);
+        const glm::vec4 viewAnchor = view * glm::vec4(span.anchor, 1.0f);
         for (int index = span.commandStart; index < span.commandEnd; ++index) {
-            while (boundaryIndex < boundaries.size() && boundaries[boundaryIndex].commandStart <= index)
-                binding = boundaries[boundaryIndex++].binding;
-            const ImDrawCmd &command = m_world->CmdBuffer[index];
-            if (command.ElemCount > 0 && !command.UserCallback)
-                draws.push_back({&command, binding, span.alwaysOnTop, -viewAnchor.z});
+            const auto &captured = snapshot.draws[2][index];
+            if (captured.material && captured.texture)
+                draws.push_back({index, span.alwaysOnTop, -viewAnchor.z});
         }
     }
     if (draws.empty()) {
         if (!m_reportedWorldCommandState) {
-            std::printf("INFERNUX_WEB_WORLD_UI_COMMAND_STATE spans=%zu vertices=%d indices=%d draws=0 mask=%u\n",
-                        m_worldElements.size(), m_world->VtxBuffer.Size, m_world->IdxBuffer.Size, cullingMask);
+            std::printf("INFERNUX_WEB_WORLD_UI_COMMAND_STATE spans=%zu vertices=%zu indices=%zu draws=0 mask=%u\n",
+                        worldElements.size(), geometry->vertices.size() / sizeof(WorldVertex),
+                        geometry->indices.size() / sizeof(ImDrawIdx), cullingMask);
             m_reportedWorldCommandState = true;
         }
         return false;
@@ -784,70 +847,38 @@ bool WebScreenUIRenderer::RenderWorld(wgpu::RenderPassEncoder pass, Camera &came
             return !a.top;
         return a.distance > b.distance;
     });
-    const uint64_t vertexBytes = vertices.size() * sizeof(WorldVertex);
-    if ((m_world->IdxBuffer.Size * sizeof(ImDrawIdx)) % 4 != 0)
-        m_world->IdxBuffer.push_back(0);
-    const uint64_t indexBytes = static_cast<uint64_t>(m_world->IdxBuffer.Size) * sizeof(ImDrawIdx);
     constexpr uint64_t constantStride = 256;
     static_assert(sizeof(WorldConstants) <= constantStride);
-    if (!EnsureBuffer(m_worldVertexBuffer, m_worldVertexCapacity, vertexBytes, wgpu::BufferUsage::Vertex) ||
-        !EnsureBuffer(m_worldIndexBuffer, m_worldIndexCapacity, indexBytes, wgpu::BufferUsage::Index) ||
-        !EnsureBuffer(m_worldConstantsBuffer, m_worldConstantsCapacity, constantStride * draws.size(),
-                      wgpu::BufferUsage::Uniform))
+    const auto buffer = PrepareConstants(2, constantStride * draws.size());
+    if (!buffer.IsValid())
         return false;
-    m_queue.WriteBuffer(m_worldVertexBuffer, 0, vertices.data(), vertexBytes);
-    m_queue.WriteBuffer(m_worldIndexBuffer, 0, m_world->IdxBuffer.Data, indexBytes);
-    pass.SetVertexBuffer(0, m_worldVertexBuffer, 0, vertexBytes);
-    pass.SetIndexBuffer(m_worldIndexBuffer,
-                        sizeof(ImDrawIdx) == 2 ? wgpu::IndexFormat::Uint16 : wgpu::IndexFormat::Uint32, 0, indexBytes);
-    pass.SetScissorRect(0, 0, width, height);
-    std::unordered_map<std::string, wgpu::BindGroup> textureGroups;
+    WebGpuGraphicsCommandContext context;
+    const auto commands = m_rhi->MakeGraphicsCommandEncoder(context, pass);
+    commands.BindVertexBuffer(0, geometry->vertexBuffer->GetBuffer(), 0, geometry->vertices.size());
+    commands.BindIndexBuffer(geometry->indexBuffer->GetBuffer(), kIndexFormat, 0, geometry->indices.size());
+    commands.SetScissor(0, 0, width, height);
     for (size_t index = 0; index < draws.size(); ++index) {
         const Draw &draw = draws[index];
-        const uint64_t textureId = static_cast<uint64_t>(draw.command->GetTexID());
-        wgpu::TextureView textureView = m_fontView;
-        if (textureId != kFontTextureId) {
-            const auto found = m_textures.find(textureId);
-            if (found == m_textures.end())
-                continue;
-            textureView = found->second.view;
-        }
-        const auto [sampler, samplerKey] = ResolveMaterialSampler(draw.binding, textureId);
-        auto group = textureGroups.find(samplerKey);
-        if (group == textureGroups.end()) {
-            std::array<wgpu::BindGroupEntry, 2> entries{};
-            entries[0].binding = 0;
-            entries[0].textureView = textureView;
-            entries[1].binding = 1;
-            entries[1].sampler = sampler;
-            wgpu::BindGroupDescriptor descriptor;
-            descriptor.layout = m_textureLayout;
-            descriptor.entryCount = entries.size();
-            descriptor.entries = entries.data();
-            group = textureGroups.emplace(samplerKey, m_device.CreateBindGroup(&descriptor)).first;
-        }
-        if (!group->second)
-            return false;
+        const auto &captured = snapshot.draws[2][draw.commandIndex];
+        const auto &command = snapshot.commands->draws[2][draw.commandIndex];
         WorldConstants constants;
         constants.viewProjection = viewProjection;
-        constants.materialColor = glm::make_vec4(draw.binding.baseColor.data());
-        constants.alphaClipEnabled = draw.binding.alphaClipEnabled ? 1.0f : 0.0f;
-        constants.alphaClipThreshold = draw.binding.alphaClipThreshold;
+        constants.materialColor = captured.tint;
+        constants.alphaClipEnabled = captured.alphaClipEnabled ? 1.0f : 0.0f;
+        constants.alphaClipThreshold = captured.alphaClipThreshold;
         constants.screenScale[0] = 2.0f / (std::max(std::abs(projection[1][1]), 1.0e-6f) * static_cast<float>(height));
         constants.screenScale[1] = 0.0f;
         constants.cameraRight = glm::vec4(cameraRight, 0.0f);
         constants.cameraUp = glm::vec4(cameraUp, 0.0f);
         const uint64_t offset = index * constantStride;
-        m_queue.WriteBuffer(m_worldConstantsBuffer, offset, &constants, sizeof(constants));
+        m_rhi->WriteBuffer(buffer, offset, &constants, sizeof(constants));
         const uint32_t dynamicOffset = static_cast<uint32_t>(offset);
-        if (!m_materials->Bind(pass, draw.binding, true, draw.top, m_worldConstantsBuffer, 2, dynamicOffset, target))
-            continue;
-        pass.SetBindGroup(3, group->second);
-        pass.DrawIndexed(draw.command->ElemCount, 1, draw.command->IdxOffset,
-                         static_cast<int32_t>(draw.command->VtxOffset), 0);
+        m_materials->Bind(commands, *captured.material, draw.top, buffer, 2, dynamicOffset, target,
+                          captured.texture->handle);
+        commands.DrawIndexed(command.indexCount, 1, command.firstIndex, static_cast<int32_t>(command.baseVertex), 0);
     }
     if (!m_reportedFirstWorldDraw) {
-        std::printf("INFERNUX_WEB_WORLD_UI_READY elements=%zu draws=%zu\n", m_worldElements.size(), draws.size());
+        std::printf("INFERNUX_WEB_WORLD_UI_READY elements=%zu draws=%zu\n", worldElements.size(), draws.size());
         m_reportedFirstWorldDraw = true;
     }
     return true;

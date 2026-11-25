@@ -612,7 +612,7 @@ std::string WebParticleRuntime::State::PrepareGraph(uint64_t graphInstanceId, Py
                     {"particle_" + std::to_string(index) + "_" + kStageNames[stage], sourcePath, text},
                     ShaderCodeTarget::Wgsl);
             }
-            desc.reflectedKernels = &compiled;
+            desc.shaderTargets = &compiled;
             desc.reflectedSpawnBindings = {
                 {0, rhi::BindingType::StorageBuffer, graph->burstRequests},
                 {1, rhi::BindingType::StorageBuffer, graph->spawnMetadata,
@@ -807,15 +807,18 @@ bool WebParticleRuntime::StateWasPreserved(uint64_t emitterId) const noexcept
     return found != m_state->emitters.end() && found->second->stateWasPreserved;
 }
 
+bool WebParticleRuntime::HasPendingCompute() const noexcept
+{
+    for (const auto &[_, emitter] : m_state->emitters)
+        if (!emitter->pending.empty() || emitter->resetPending)
+            return true;
+    return false;
+}
+
 bool WebParticleRuntime::RecordCompute(wgpu::CommandEncoder commandEncoder)
 {
     if (!m_state->emissionSupported || !m_state->rhi || !commandEncoder)
         return !m_state->emissionSupported;
-    bool hasWork = false;
-    for (const auto &[_, emitter] : m_state->emitters)
-        hasWork = hasWork || !emitter->pending.empty() || emitter->resetPending;
-    if (!hasWork)
-        return true;
     const auto recordStage = [&](const auto &record) {
         wgpu::ComputePassDescriptor passDesc;
         auto pass = commandEncoder.BeginComputePass(&passDesc);
