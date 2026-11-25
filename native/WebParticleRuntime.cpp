@@ -10,7 +10,6 @@
 #include <function/renderer/particle/ParticleGpuRuntime.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/ShaderAsset/ShaderLoader.h>
-#include <function/resources/ShaderAsset/SlangNativeModule.h>
 #include <function/resources/ShaderAsset/SlangParticleModule.h>
 
 #include <glm/glm.hpp>
@@ -35,11 +34,6 @@ namespace infernux::web
 {
 namespace
 {
-
-constexpr std::array<const char *, static_cast<size_t>(particle::GpuKernelStage::Count)> kStageNames = {
-    "bootstrap",        "init",         "update",    "update_rendering_fused", "contact_prepare", "contact_solve",
-    "contact_dispatch", "render_reset", "rendering",
-};
 
 template <typename T> bool ReadUnsigned(PyObject *value, T &result)
 {
@@ -595,30 +589,23 @@ std::string WebParticleRuntime::State::PrepareGraph(uint64_t graphInstanceId, Py
                 desc.stateStride == 0 || desc.stateStride % 16 != 0 ||
                 !ReadUnsigned(Field(program, "event_type_count"), desc.eventTypeCount))
                 return "WebGPU particle program layout is invalid";
-            PyObject *hash = Field(program, "kernel_hash");
-            const char *kernelHash = hash && PyUnicode_Check(hash) ? PyUnicode_AsUTF8(hash) : nullptr;
-            if (!kernelHash || std::strlen(kernelHash) != 64) {
-                PyErr_Clear();
-                return "WebGPU particle kernel hash is invalid";
-            }
-
             // Web simulation records the update and render export separately.
             desc.supportsFusedUpdateRendering = false;
-            PyObject *sources = Field(program, "kernel_sources");
-            std::array<ShaderTargetCode, kStageNames.size()> compiled;
-            for (size_t stage = 0; stage < kStageNames.size(); ++stage) {
+            PyObject *stages = Field(program, "stages");
+            particle::ParticleSimulationTargets compiled;
+            for (size_t stage = 0; stage < compiled.size(); ++stage) {
                 if (static_cast<particle::GpuKernelStage>(stage) == particle::GpuKernelStage::UpdateRenderingFused)
                     continue;
-                PyObject *value = Field(sources, kStageNames[stage]);
-                const char *text = value && PyUnicode_Check(value) ? PyUnicode_AsUTF8(value) : nullptr;
-                if (!text) {
+                const char *name = particle::ParticleSimulationStageNames[stage];
+                PyObject *value = Field(stages, name);
+                char *bytes = nullptr;
+                Py_ssize_t size = 0;
+                if (!value || PyBytes_AsStringAndSize(value, &bytes, &size) < 0) {
                     PyErr_Clear();
-                    return std::string("WebGPU particle stage source is missing: ") + kStageNames[stage];
+                    return std::string("WebGPU particle stage archive is missing: ") + name;
                 }
-                const std::string sourcePath = std::string("Particle/") + kStageNames[stage] + ".slang";
-                compiled[stage] = CompileSlangNativeModule(
-                    {"particle_" + std::to_string(index) + "_" + kStageNames[stage], sourcePath, text},
-                    ShaderCodeTarget::Wgsl);
+                compiled[stage] =
+                    particle::DecodeParticleComputeStage({bytes, static_cast<size_t>(size)}, ShaderCodeTarget::Wgsl, name);
             }
             desc.shaderTargets = &compiled;
             desc.programCache = computePrograms;
