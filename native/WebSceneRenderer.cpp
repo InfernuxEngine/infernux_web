@@ -778,26 +778,7 @@ bool WebSceneRenderer::Initialize(WebGpuRhiDevice &device)
 {
     auto &s = *m_impl;
     s.device = &device;
-    rhi::BindingLayoutDesc viewLayout;
-    viewLayout.entryCount = kSunShadowMaskViewBinding + 1;
-    for (uint32_t binding = 0; binding < 8; ++binding) {
-        auto &entry = viewLayout.entries[binding];
-        entry.binding = binding;
-        entry.visibility = rhi::ShaderStage::Fragment;
-        entry.type = binding == 0   ? rhi::BindingType::SampledTexture
-                     : binding <= 3 ? rhi::BindingType::StorageBuffer
-                     : binding == 6 ? rhi::BindingType::Sampler
-                                    : rhi::BindingType::UniformBuffer;
-        entry.depthRead = binding == 0;
-        entry.readOnlyStorage = binding >= 1 && binding <= 3;
-    }
-    viewLayout.entries[5].visibility = rhi::ShaderStage::Vertex | rhi::ShaderStage::Fragment;
-    viewLayout.entries[6].samplerType = rhi::SamplerBindingType::NonFiltering;
-    viewLayout.entries[7].visibility = rhi::ShaderStage::Vertex;
-    viewLayout.entries[kSunShadowMaskViewBinding].binding = kSunShadowMaskViewBinding;
-    viewLayout.entries[kSunShadowMaskViewBinding].type = rhi::BindingType::SampledTexture;
-    viewLayout.entries[kSunShadowMaskViewBinding].visibility = rhi::ShaderStage::Fragment;
-    s.viewLayout = device.CreateBindingLayout(viewLayout);
+    s.viewLayout = device.CreateBindingLayout(SceneShaderViewLayout());
     SceneRenderExtractor::SetMaterialPreparation(
         [this](const std::shared_ptr<InxMaterial> &material) { PrepareMaterial(*material); });
     const auto solid = [&](std::array<uint8_t, 4> pixel, bool srgb) {
