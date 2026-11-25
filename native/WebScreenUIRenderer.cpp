@@ -14,8 +14,6 @@
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxTexture/InxTexture.h>
-#include <function/resources/ShaderAsset/SlangNativeModule.h>
-#include <function/resources/ShaderAsset/SlangUIModule.h>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <imgui_internal.h>

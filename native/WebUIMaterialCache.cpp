@@ -3,6 +3,7 @@
 
 #include <function/renderer/InxRenderStruct.h>
 #include <function/renderer/RenderWorld.h>
+#include <function/renderer/gui/BuiltinUIProgram.h>
 #include <function/renderer/gui/UIMaterialValues.h>
 #include <function/renderer/rhi/RhiBuffer.h>
 #include <function/renderer/shader/DeviceShaderProgram.h>
@@ -11,8 +12,6 @@
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/ShaderAsset/ShaderAsset.h>
-#include <function/resources/ShaderAsset/SlangNativeModule.h>
-#include <function/resources/ShaderAsset/SlangUIModule.h>
 #include <function/scene/SceneManager.h>
 #include <glm/gtc/matrix_inverse.hpp>
 
@@ -144,8 +143,7 @@ void WebUIMaterialCache::Initialize(WebGpuRhiDevice &rhi, TextureResolver textur
     images.entries[images.entryCount++] = {1, rhi::BindingType::Sampler, rhi::ShaderStage::Fragment};
     m_sharedLayouts[2] = rhi.CreateBindingLayout(images);
     for (size_t index = 0; index < m_defaults.size(); ++index) {
-        const auto &source = index == 0 ? GetSlangScreenUIModule() : GetSlangWorldUIModule();
-        const auto &code = CompileSlangNativeModule(source, ShaderCodeTarget::Wgsl);
+        const auto code = LoadBuiltinUIProgram(index == 0 ? BuiltinUIProgram::Screen : BuiltinUIProgram::World);
         auto prepared = std::make_shared<Prepared>();
         prepared->program = PrepareProgram(SelectGraphicsShaderEntries(code), index != 0);
         m_defaults[index] = std::move(prepared);

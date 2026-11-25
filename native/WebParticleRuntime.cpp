@@ -4,13 +4,13 @@
 #include "WebSceneRenderer.h"
 
 #include <function/renderer/RenderWorld.h>
+#include <function/renderer/particle/BuiltinParticleProgram.h>
 #include <function/renderer/particle/ParticleComputePipeline.h>
 #include <function/renderer/particle/ParticleGpuGraphicsProgram.h>
 #include <function/renderer/particle/ParticleGpuRenderer.h>
 #include <function/renderer/particle/ParticleGpuRuntime.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/ShaderAsset/ShaderLoader.h>
-#include <function/resources/ShaderAsset/SlangParticleModule.h>
 
 #include <glm/glm.hpp>
 #include <pybind11/pybind11.h>
@@ -572,11 +572,8 @@ std::string WebParticleRuntime::State::PrepareGraph(uint64_t graphInstanceId, Py
         return "WebGPU particle graph buffers could not be created";
 
     try {
-        if (!spriteGeometry) {
-            const auto &geometry = GetSlangParticleGraphicsModules().front().module;
-            spriteGeometry = std::make_shared<const ShaderCompilation>(
-                SlangCompiler::Get().Compile(geometry, {}, {ShaderCodeTarget::Wgsl}));
-        }
+        if (!spriteGeometry)
+            spriteGeometry = particle::LoadBuiltinParticleGraphicsProgram(particle::BuiltinParticleProgram::Billboard);
         for (Py_ssize_t index = 0; index < programCount; ++index) {
             PyObject *program = PySequence_Fast_GET_ITEM(programOwner.get(), index);
             uint64_t id = 0;

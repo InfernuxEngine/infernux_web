@@ -269,6 +269,8 @@ add_executable(InfernuxWebPlayerHost
 )
 include("${INFERNUX_ENGINE_SOURCE_ROOT}/cmake/InfernuxPhysicsCook.cmake")
 infernux_cook_scene_programs(InfernuxWebPlayerHost wgsl)
+infernux_cook_ui_programs(InfernuxWebPlayerHost wgsl)
+infernux_cook_particle_programs(InfernuxWebPlayerHost wgsl)
 set_target_properties(InfernuxWebPlayerHost PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
