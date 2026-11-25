@@ -43,7 +43,7 @@ class WebUIMaterialCache final
     {
         rhi::Device &device;
         rhi::BindGroupHandle handle;
-        BindingGroup(rhi::Device &device, const rhi::BindGroupDesc &desc);
+        BindingGroup(WebGpuRhiDevice &device, const rhi::BindGroupDesc &desc);
         ~BindingGroup();
         BindingGroup(const BindingGroup &) = delete;
         BindingGroup &operator=(const BindingGroup &) = delete;

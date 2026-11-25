@@ -47,7 +47,7 @@ rhi::BindingLayoutEntry UniformBinding(uint32_t binding, uint64_t size)
     return entry;
 }
 
-WebUIMaterialCache::Group UniformGroup(rhi::Device &device, rhi::BindingLayoutHandle &layout, uint32_t binding,
+WebUIMaterialCache::Group UniformGroup(WebGpuRhiDevice &device, rhi::BindingLayoutHandle &layout, uint32_t binding,
                                       const rhi::BufferResource &buffer)
 {
     rhi::BindingLayoutDesc desc;
@@ -61,11 +61,11 @@ WebUIMaterialCache::Group UniformGroup(rhi::Device &device, rhi::BindingLayoutHa
 }
 } // namespace
 
-WebUIMaterialCache::BindingGroup::BindingGroup(rhi::Device &owner, const rhi::BindGroupDesc &desc)
+WebUIMaterialCache::BindingGroup::BindingGroup(WebGpuRhiDevice &owner, const rhi::BindGroupDesc &desc)
     : device(owner), handle(device.CreateBindGroup(desc))
 {
     if (!handle.IsValid())
-        throw UIShaderMaterialError("UI resource binding failed: " + device.LastError());
+        throw UIShaderMaterialError("UI resource binding failed: " + owner.LastError());
 }
 
 WebUIMaterialCache::BindingGroup::~BindingGroup()

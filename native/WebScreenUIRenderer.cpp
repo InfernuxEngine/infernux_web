@@ -743,15 +743,14 @@ CompletedUIFrame WebScreenUIRenderer::CaptureCommands(std::shared_ptr<const Rend
     return snapshot;
 }
 
-bool WebScreenUIRenderer::Render(const CompletedUIFrame &ui, wgpu::RenderPassEncoder pass, int list,
-                                 uint32_t width, uint32_t height,
-                                  const MaterialPassPipelineDescriptor &target)
+bool WebScreenUIRenderer::Render(const CompletedUIFrame &ui, rhi::GraphicsCommandEncoder commands, int list,
+                                 uint32_t width, uint32_t height, const MaterialPassPipelineDescriptor &target)
 {
     if (!ui)
         return false;
     const auto &snapshot = static_cast<const Snapshot &>(*ui);
     const auto &geometry = snapshot.commands->geometry[list];
-    if (!pass || !geometry || width == 0 || height == 0)
+    if (!commands.IsValid() || !geometry || width == 0 || height == 0)
         return false;
     const auto &draws = snapshot.draws[list];
     constexpr uint64_t constantStride = 256;
@@ -759,8 +758,6 @@ bool WebScreenUIRenderer::Render(const CompletedUIFrame &ui, wgpu::RenderPassEnc
     const auto buffer = PrepareConstants(list, constantStride * draws.size());
     if (!buffer.IsValid())
         return false;
-    WebGpuGraphicsCommandContext context;
-    const auto commands = m_rhi->MakeGraphicsCommandEncoder(context, pass);
     commands.BindVertexBuffer(0, geometry->vertexBuffer->GetBuffer(), 0, geometry->vertices.size());
     commands.BindIndexBuffer(geometry->indexBuffer->GetBuffer(), kIndexFormat, 0, geometry->indices.size());
     for (size_t commandIndex = 0; commandIndex < draws.size(); ++commandIndex) {
@@ -797,7 +794,7 @@ bool WebScreenUIRenderer::Render(const CompletedUIFrame &ui, wgpu::RenderPassEnc
     return true;
 }
 
-bool WebScreenUIRenderer::RenderWorld(const CompletedUIFrame &ui, wgpu::RenderPassEncoder pass,
+bool WebScreenUIRenderer::RenderWorld(const CompletedUIFrame &ui, rhi::GraphicsCommandEncoder commands,
                                      const RenderViewData &camera, uint32_t width,
                                      uint32_t height, const MaterialPassPipelineDescriptor &target, uint32_t layerMask)
 {
@@ -806,7 +803,7 @@ bool WebScreenUIRenderer::RenderWorld(const CompletedUIFrame &ui, wgpu::RenderPa
     const auto &snapshot = static_cast<const Snapshot &>(*ui);
     const auto &geometry = snapshot.commands->geometry[2];
     const auto &worldElements = snapshot.commands->worldElements;
-    if (!pass || !geometry || worldElements.empty() || width == 0 || height == 0)
+    if (!commands.IsValid() || !geometry || worldElements.empty() || width == 0 || height == 0)
         return false;
     m_materials->StageCamera(camera);
     const auto &viewProjection = camera.viewProjection;
@@ -852,8 +849,6 @@ bool WebScreenUIRenderer::RenderWorld(const CompletedUIFrame &ui, wgpu::RenderPa
     const auto buffer = PrepareConstants(2, constantStride * draws.size());
     if (!buffer.IsValid())
         return false;
-    WebGpuGraphicsCommandContext context;
-    const auto commands = m_rhi->MakeGraphicsCommandEncoder(context, pass);
     commands.BindVertexBuffer(0, geometry->vertexBuffer->GetBuffer(), 0, geometry->vertices.size());
     commands.BindIndexBuffer(geometry->indexBuffer->GetBuffer(), kIndexFormat, 0, geometry->indices.size());
     commands.SetScissor(0, 0, width, height);

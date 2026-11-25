@@ -1557,14 +1557,20 @@ void Frame(bool synchronizeScreen)
                         case Type::DrawShadowCasters:
                             g_sceneRenderer.Record(pass, command, target, sunShadowMask);
                             break;
-                        case Type::DrawWorldUI:
-                            (void)g_screenUIRenderer.RenderWorld(plan->worldUI, pass, cameraView, raster.width,
-                                                                 raster.height, target, command.worldUILayerMask);
+                        case Type::DrawWorldUI: {
+                            infernux::web::WebGpuGraphicsCommandContext context;
+                            const auto commands = g_rhi->MakeGraphicsCommandEncoder(context, pass);
+                            (void)g_screenUIRenderer.RenderWorld(plan->worldUI, commands, cameraView, raster.width,
+                                                                raster.height, target, command.worldUILayerMask);
                             break;
-                        case Type::DrawScreenUI:
-                            (void)g_screenUIRenderer.Render(plan->ui, pass, command.screenUIList, raster.width,
+                        }
+                        case Type::DrawScreenUI: {
+                            infernux::web::WebGpuGraphicsCommandContext context;
+                            const auto commands = g_rhi->MakeGraphicsCommandEncoder(context, pass);
+                            (void)g_screenUIRenderer.Render(plan->ui, commands, command.screenUIList, raster.width,
                                                             raster.height, target);
                             break;
+                        }
                         default:
                             throw std::invalid_argument("Unexpected non-raster command in a render pass");
                         }
@@ -1619,8 +1625,10 @@ void Frame(bool synchronizeScreen)
                 infernux::MaterialPassPipelineDescriptor target;
                 target.colorFormats = {ToRhiFormat(g_surfaceFormat)};
                 splashUI = g_screenUIRenderer.CaptureCommands({});
-                (void)g_screenUIRenderer.Render(splashUI, pass, 0, g_width, g_height, target);
-                (void)g_screenUIRenderer.Render(splashUI, pass, 1, g_width, g_height, target);
+                infernux::web::WebGpuGraphicsCommandContext context;
+                const auto commands = g_rhi->MakeGraphicsCommandEncoder(context, pass);
+                (void)g_screenUIRenderer.Render(splashUI, commands, 0, g_width, g_height, target);
+                (void)g_screenUIRenderer.Render(splashUI, commands, 1, g_width, g_height, target);
             }
             pass.End();
         }

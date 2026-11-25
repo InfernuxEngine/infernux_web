@@ -6,7 +6,6 @@
 #include <glm/mat4x4.hpp>
 #include <glm/vec4.hpp>
 #include <imgui.h>
-#include <webgpu/webgpu_cpp.h>
 
 #include <array>
 #include <cstdint>
@@ -81,9 +80,9 @@ class WebScreenUIRenderer final
     [[nodiscard]] Commands RecordCommands();
     [[nodiscard]] CompletedUIFrame CaptureCommands(std::shared_ptr<const RenderWorldFrame> world, Commands commands);
     [[nodiscard]] CompletedUIFrame CaptureCommands(std::shared_ptr<const RenderWorldFrame> world);
-    bool Render(const CompletedUIFrame &ui, wgpu::RenderPassEncoder pass, int list, uint32_t width, uint32_t height,
-                const MaterialPassPipelineDescriptor &target);
-    bool RenderWorld(const CompletedUIFrame &ui, wgpu::RenderPassEncoder pass, const RenderViewData &camera,
+    bool Render(const CompletedUIFrame &ui, rhi::GraphicsCommandEncoder commands, int list, uint32_t width,
+                uint32_t height, const MaterialPassPipelineDescriptor &target);
+    bool RenderWorld(const CompletedUIFrame &ui, rhi::GraphicsCommandEncoder commands, const RenderViewData &camera,
                      uint32_t width, uint32_t height, const MaterialPassPipelineDescriptor &target,
                      uint32_t layerMask = 0xffffffffu);
 
