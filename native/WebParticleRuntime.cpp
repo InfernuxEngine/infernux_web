@@ -4,6 +4,7 @@
 #include "WebSceneRenderer.h"
 
 #include <function/renderer/RenderWorld.h>
+#include <function/renderer/particle/ParticleGpuGraphicsProgram.h>
 #include <function/renderer/particle/ParticleGpuRenderer.h>
 #include <function/renderer/particle/ParticleGpuRuntime.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
@@ -330,6 +331,7 @@ struct WebParticleRuntime::State
     WebGpuRhiDevice *rhi = nullptr;
     WebSceneRenderer *scene = nullptr;
     std::shared_ptr<const ShaderCompilation> spriteGeometry;
+    std::unique_ptr<particle::ParticleGpuGraphicsProgramCache> graphicsPrograms;
     std::unordered_map<uint64_t, std::unique_ptr<Graph>> graphs;
     std::unordered_map<uint64_t, std::unique_ptr<Emitter>> emitters;
     std::unordered_set<uint64_t> capacityLimitedGraphs;
@@ -374,6 +376,7 @@ struct WebParticleRuntime::State
         capacityLimitedEmitterGraphs.clear();
         capacityLimitedEmitterRevisions.clear();
         spriteGeometry.reset();
+        graphicsPrograms.reset();
         rhi = nullptr;
         scene = nullptr;
         emissionSupported = true;
@@ -400,6 +403,7 @@ bool WebParticleRuntime::Initialize(WebGpuRhiDevice &device, WebSceneRenderer &s
     }
     m_state->rhi = &device;
     m_state->scene = &scene;
+    m_state->graphicsPrograms = std::make_unique<particle::ParticleGpuGraphicsProgramCache>(device);
     constexpr uint32_t kRequiredParticleStorageBuffersPerStage = 12;
     const uint32_t availableStorageBuffers = device.GetCapabilities().limits.maxStorageBuffersPerStage;
     if (availableStorageBuffers < kRequiredParticleStorageBuffersPerStage) {
@@ -638,6 +642,7 @@ std::string WebParticleRuntime::State::PrepareGraph(uint64_t graphInstanceId, Py
             for (Py_ssize_t outputIndex = 0; outputIndex < PySequence_Fast_GET_SIZE(outputs.get()); ++outputIndex) {
                 auto output = DecodeSpriteOutput(PySequence_Fast_GET_ITEM(outputs.get(), outputIndex));
                 output.geometry = spriteGeometry;
+                output.programCache = graphicsPrograms.get();
                 output.instances = emitter.runtime->InstanceBuffer();
                 output.renderIndices = emitter.runtime->RenderIndexBuffer();
                 output.textureResolver =
