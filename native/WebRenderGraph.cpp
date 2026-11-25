@@ -21,7 +21,6 @@
 #include <function/renderer/rhi/RhiRenderTexture.h>
 #include <function/renderer/shader/BuiltinSceneProgram.h>
 #include <function/renderer/shader/ShaderViewBindings.h>
-#include <function/resources/ShaderAsset/SlangCompiler.h>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -699,38 +698,72 @@ struct WebRenderGraph::Impl
         }
     }
 
+    static bool CanTransferRegion(rhi::PixelFormat source, rhi::PixelFormat destination, rhi::SampleCount samples)
+    {
+        return !rhi::IsDepthFormat(destination) && samples == rhi::SampleCount::One && source == destination;
+    }
+
+    static uint32_t RegionPipelineKey(rhi::PixelFormat format, rhi::SampleCount samples)
+    {
+        return (uint32_t(format) << 8) | uint32_t(samples);
+    }
+
+    void PrepareRegionCopy(const Texture &source, const Texture &destination, rhi::SampleCount samples)
+    {
+        const auto format = destination->GetFormat();
+        const auto key = RegionPipelineKey(format, samples);
+        if (CanTransferRegion(source->GetFormat(), format, samples) || regionRenderers.count(key))
+            return;
+        regionRenderers.emplace(key, std::make_unique<TextureRegionRenderer>(
+                                         device, LoadBuiltinTextureRegionProgram(format, samples), format, samples));
+    }
+
+    void PrepareRegionCopies(const Texture &finalColor)
+    {
+        for (const auto index : order) {
+            const auto &transfer = passes[index].transfer;
+            if (transfer && transfer->type == GraphCommandType::CopyTexture) {
+                const auto &command = *graph->passes[index].PrimaryCommand();
+                PrepareRegionCopy(textures.at(command.sourceResource), textures.at(command.destinationResource),
+                                  transfer->textureSamples);
+            }
+        }
+        const auto &output = viewport.Output();
+        if (!output)
+            return;
+        PrepareRegionCopy(finalColor, output->color, rhi::SampleCount::One);
+        if (!viewport.IsPartial())
+            return;
+        // Viewport restore and publication use the same formats and sample counts.
+        if (output->multisampleColor)
+            PrepareRegionCopy(cameraTarget->multisampleColor, output->multisampleColor, output->description.samples);
+        if (output->depth)
+            PrepareRegionCopy(cameraTarget->depth, output->depth, output->description.samples);
+    }
+
     void CopyRegion(wgpu::CommandEncoder encoder, const Texture &source, const Texture &destination,
                     const rhi::TextureCopyRegion &region, rhi::SampleCount count)
     {
         if (source == destination)
             return;
-        const bool depth = rhi::IsDepthFormat(destination->GetFormat());
-        if (!depth && count == rhi::SampleCount::One && source->GetFormat() == destination->GetFormat()) {
+        const auto format = destination->GetFormat();
+        if (CanTransferRegion(source->GetFormat(), format, count)) {
             WebGpuTransferCommandContext context;
             device.MakeTransferCommandEncoder(context, encoder)
                 .CopyTexture(source->GetTexture(), destination->GetTexture(), region);
             return;
         }
-        const auto key = (uint32_t(destination->GetFormat()) << 8) | uint32_t(count);
-        auto &renderer = regionRenderers[key];
-        if (!renderer) {
-            const auto program = SlangCompiler::Get().Compile(
-                {"inx_texture_region_" + std::to_string(key), "Infernux/TextureRegion.slang",
-                 TextureRegionRenderer::ShaderSource(depth, count != rhi::SampleCount::One)},
-                {}, {ShaderCodeTarget::Wgsl});
-            renderer =
-                std::make_unique<TextureRegionRenderer>(device, program.targets[0], destination->GetFormat(), count);
-        }
+        const auto &renderer = regionRenderers.at(RegionPipelineKey(format, count));
         rhi::RasterPassDescription description;
         description.width = region.destinationX + region.width;
         description.height = region.destinationY + region.height;
-        if (depth) {
+        if (rhi::IsDepthFormat(format)) {
             description.depth.view = destination->GetView();
-            description.depth.format = destination->GetFormat();
+            description.depth.format = format;
         } else {
             description.colorCount = 1;
             description.colors[0].view = destination->GetView();
-            description.colors[0].format = destination->GetFormat();
+            description.colors[0].format = format;
         }
         WebGpuRasterPass native;
         device.PrepareRasterPass(description, native);
@@ -994,6 +1027,7 @@ bool WebRenderGraph::Apply(std::shared_ptr<const RenderGraphDescription> graph, 
         pass.native.descriptor.label = source.name.c_str();
     }
     s.CompileResolves();
+    s.PrepareRegionCopies(Output());
     return true;
 }
 
