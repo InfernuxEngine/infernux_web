@@ -10,6 +10,7 @@
 #include "InfernuxWebHostModule.h"
 #include <function/renderer/gui/InxTextGeometry.h>
 #include <function/renderer/gui/InxTextLayout.h>
+#include <function/renderer/gui/WorldUIDrawOrder.h>
 #include <function/resources/AssetRegistry/AssetRegistry.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/InxTexture/InxTexture.h>
@@ -530,10 +531,8 @@ struct WebScreenUIRenderer::CommandLists
 
     struct WorldDrawSpan
     {
-        glm::vec3 anchor;
+        WorldUIElementPlacement placement;
         int commandStart, commandEnd;
-        uint32_t layer;
-        bool alwaysOnTop;
     };
 
     std::array<std::shared_ptr<const Geometry>, 3> geometry;
@@ -657,8 +656,8 @@ WebScreenUIRenderer::Commands WebScreenUIRenderer::RecordCommands()
         return {};
     auto result = std::make_shared<CommandLists>();
     for (const auto &span : m_worldElements)
-        result->worldElements.push_back({glm::vec3(span.localToWorld[3]), span.commandStart, span.commandEnd,
-                                         span.layer, span.alwaysOnTop});
+        result->worldElements.push_back({{glm::vec3(span.localToWorld[3]), 1u << span.layer, span.alwaysOnTop},
+                                         span.commandStart, span.commandEnd});
     for (int list = 0; list < 3; ++list) {
         const auto *source = DrawList(list);
         if (!source || source->VtxBuffer.empty() || source->IdxBuffer.empty())
@@ -816,18 +815,17 @@ bool WebScreenUIRenderer::RenderWorld(const CompletedUIFrame &ui, rhi::GraphicsC
     struct Draw
     {
         int commandIndex;
-        bool top = false;
-        float distance = 0.0f;
+        bool top;
     };
+    const auto order = OrderWorldUIElements(worldElements, view, cullingMask,
+                                            [](const auto &span) { return span.placement; });
     std::vector<Draw> draws;
-    for (const auto &span : worldElements) {
-        if ((cullingMask & (1u << span.layer)) == 0)
-            continue;
-        const glm::vec4 viewAnchor = view * glm::vec4(span.anchor, 1.0f);
+    for (const auto &element : order) {
+        const auto &span = worldElements[element.index];
         for (int index = span.commandStart; index < span.commandEnd; ++index) {
             const auto &captured = snapshot.draws[2][index];
             if (captured.material && captured.texture)
-                draws.push_back({index, span.alwaysOnTop, -viewAnchor.z});
+                draws.push_back({index, element.alwaysOnTop});
         }
     }
     if (draws.empty()) {
@@ -839,11 +837,6 @@ bool WebScreenUIRenderer::RenderWorld(const CompletedUIFrame &ui, rhi::GraphicsC
         }
         return false;
     }
-    std::stable_sort(draws.begin(), draws.end(), [](const Draw &a, const Draw &b) {
-        if (a.top != b.top)
-            return !a.top;
-        return a.distance > b.distance;
-    });
     constexpr uint64_t constantStride = 256;
     static_assert(sizeof(WorldConstants) <= constantStride);
     const auto buffer = PrepareConstants(2, constantStride * draws.size());
