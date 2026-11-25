@@ -1264,6 +1264,11 @@ const RenderGraphDescription &WebRenderGraph::Description() const noexcept
     return *m_impl->graph;
 }
 
+const rhi::RenderViewContext &WebRenderGraph::GetRenderViewContext() const noexcept
+{
+    return m_impl->view;
+}
+
 WebRenderGraph::Texture WebRenderGraph::GetTexture(const std::string &name) const
 {
     return m_impl->textures.at(name);

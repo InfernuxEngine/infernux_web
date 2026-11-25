@@ -16,13 +16,13 @@
 #include <function/renderer/shader/BuiltinSceneProgram.h>
 #include <function/renderer/shader/ShaderViewBindings.h>
 
-#include <core/math/DepthConvention.h>
 #include <core/types/ColorSpace.h>
 #include <function/renderer/MaterialSamplerState.h>
 #include <function/renderer/MaterialBufferBinding.h>
 #include <function/renderer/RenderInstanceHistory.h>
 #include <function/renderer/RenderSurfaceRecords.h>
 #include <function/renderer/RenderViewHistory.h>
+#include <function/renderer/RenderViewUniforms.h>
 #include <function/renderer/RenderWorld.h>
 #include <function/renderer/SceneMaterialPass.h>
 #include <function/renderer/TextureUploadBuilder.h>
@@ -88,19 +88,6 @@ SceneDrawMaterialBinding SelectPassDraw(const GraphCommandDesc &command, const D
     return binding;
 }
 
-UniformBufferObject CameraUniform(const RenderViewData &view, const glm::mat4 &projection,
-                                  const glm::mat4 &previousViewProjection)
-{
-    UniformBufferObject value{};
-    value.model = glm::mat4(1);
-    value.view = view.view;
-    value.proj = projection;
-    value.previousViewProj = previousViewProjection;
-    value.inverseViewProj = glm::inverse(projection * view.view);
-    value.projectionParams = {view.nearClip, view.farClip, 1.0f / view.farClip, view.nearClip / view.farClip};
-    value.zBufferParams = depth::LinearizationParams(view.nearClip, view.farClip);
-    return value;
-}
 } // namespace
 
 struct WebSceneRenderer::Impl
@@ -1116,19 +1103,15 @@ void WebSceneRenderer::Prepare(const RenderViewPlan &plan, WebRenderGraph &graph
     s.preparedViewProjection = s.preparedProjection * view.view;
     const auto &previousProjection =
         resources.acceptedView ? resources.previousViewProjection : s.preparedViewProjection;
-    const auto viewport = CameraUniform(view, s.preparedProjection, previousProjection);
+    const auto viewport =
+        BuildViewCameraUniform(view.view, s.preparedProjection, previousProjection, view.nearClip, view.farClip);
     s.Uniform(resources.camera, viewport);
-    auto globals = s.frameGlobals;
-    globals.screenParams = {float(width), float(height), 1.0f / width, 1.0f / height};
-    globals.worldSpaceCameraPos = glm::vec4(view.position, 1.0f);
-    globals.projectionParams = viewport.projectionParams;
-    globals.zBufferParams = viewport.zBufferParams;
-    globals.frameParams.w = resources.acceptedView ? resources.previousTime : globals.time.x;
-    globals.viewOptions =
-        MakeViewOptions(view.dithering, view.stopNaNs, true, graph.AcceptedRayGeometry(), graph.AcceptedSampleIndex(),
-                        resources.acceptedView ? s.preparedJitter - resources.previousJitter : glm::vec2(0.0f));
-    globals.viewOptions.x |= graph.RayViewFlags();
-    globals.rasterJitterPixels = s.preparedJitter * glm::vec2(width, height) * 0.5f;
+    const auto globals = BuildRenderViewGlobals(
+        s.frameGlobals, viewport, graph.GetRenderViewContext(),
+        {resources.acceptedView ? resources.previousTime : s.frameGlobals.time.x, s.preparedJitter,
+         resources.acceptedView ? s.preparedJitter - resources.previousJitter : glm::vec2(0.0f),
+         graph.AcceptedRayGeometry(), graph.AcceptedSampleIndex(), graph.RayViewFlags(),
+         view.dithering, view.stopNaNs, graph.Description().outputDisplayEncoded});
     s.Uniform(s.current->globals, globals);
     const auto &buffers = graph.Description().buffers;
     if (std::any_of(buffers.begin(), buffers.end(),
