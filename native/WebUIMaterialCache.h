@@ -1,5 +1,6 @@
 #pragma once
 
+#include <core/types/ShaderProgramArtifact.h>
 #include <function/renderer/EngineGlobals.h>
 #include <function/renderer/MaterialPassPipeline.h>
 #include <function/renderer/gui/UIRasterPipeline.h>
@@ -65,9 +66,10 @@ class WebUIMaterialCache final
               const MaterialPassPipelineDescriptor &target, rhi::BindGroupHandle texture);
 
   private:
+    struct Program;
     Material Resolve(const UIShaderMaterialBinding &binding, bool world);
-    void PrepareProgram(Prepared &result, const std::vector<ShaderStageSelection> &stages, bool world);
-    [[nodiscard]] rhi::GraphicsPipelineHandle CreatePipeline(const Prepared &prepared, bool world, bool alwaysOnTop,
+    [[nodiscard]] std::shared_ptr<Program> PrepareProgram(const std::vector<ShaderStageSelection> &stages, bool world);
+    [[nodiscard]] rhi::GraphicsPipelineHandle CreatePipeline(const Program &program, bool alwaysOnTop,
                                                              const MaterialPassPipelineDescriptor &target);
     [[nodiscard]] rhi::BindGroupHandle RootGroup(Prepared &prepared, rhi::BufferHandle constants, uint32_t rootOwner);
 
@@ -79,6 +81,7 @@ class WebUIMaterialCache final
     std::array<rhi::BindingLayoutHandle, 3> m_sharedLayouts;
     std::array<Material, 2> m_defaults;
     std::unordered_map<std::string, Material> m_prepared;
+    std::unordered_map<ShaderProgramKey, std::weak_ptr<Program>, ShaderProgramKeyHash> m_programs;
 };
 
 } // namespace infernux::web
