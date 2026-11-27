@@ -396,8 +396,11 @@ struct ScreenImage
 {
     uint64_t sequence;
     bool gameRendered;
+    bool runtimeReady;
 };
 std::optional<ScreenImage> g_pendingScreenImage;
+infernux::rhi::SubmissionTicket g_firstGamePresentation;
+bool g_firstGameReady = false;
 bool g_screenFrameDue = true;
 std::array<infernux::rhi::SubmissionTicket, infernux::EngineConfig::kFrameSlotCapacity> g_foregroundFrames;
 infernux::RenderPipelineCallback *g_renderPipeline = nullptr;
@@ -1194,7 +1197,7 @@ void PresentScreen()
     g_surface.GetCurrentTexture(&surface);
     if (!surface.texture)
         return;
-    (void)g_computeQueue->SubmitGraphics(
+    const auto ticket = g_computeQueue->SubmitGraphics(
         [&] {
             wgpu::TexelCopyTextureInfo input;
             input.texture = g_rhi->GetNativeTexture(image->color->GetTexture());
@@ -1208,6 +1211,8 @@ void PresentScreen()
         image->color);
     const auto sample = *g_pendingScreenImage;
     g_pendingScreenImage.reset();
+    if (sample.runtimeReady && !g_firstGamePresentation.IsValid())
+        g_firstGamePresentation = ticket;
     InfernuxWebPublishCaptureFrame(sample.gameRendered, sample.sequence, g_rhi->GetDeviceId());
 }
 
@@ -1262,6 +1267,18 @@ void Frame(bool synchronizeScreen)
         }
     }
 #if defined(INFERNUX_WEB_ENGINE_RUNTIME)
+    if (g_pendingWorldFrame) {
+        // A view held for its ray resources already has a render consumer.
+        // Advance its producers within the same allowance before simulation spends it.
+        const auto gpuAvailability = [hasFrameSlot] {
+            return hasFrameSlot ? infernux::FrameGpuAvailability::Ready
+                                : infernux::FrameGpuAvailability::ForegroundDeferred;
+        };
+        if (g_worldRayGeometry)
+            (void)g_frameWork.AdvanceDependency(g_worldRayGeometry->PreparationSource(), gpuAvailability);
+        if (g_worldRayMaterials)
+            (void)g_frameWork.AdvanceDependency(g_worldRayMaterials->PreparationSource(), gpuAvailability);
+    }
     g_frameWork.AdvanceEarly();
     if (!g_runtimeFrameFailed && acceptLogic && !g_splashActive) {
         auto &sceneManager = infernux::SceneManager::Instance();
@@ -1729,8 +1746,10 @@ void Frame(bool synchronizeScreen)
             step->ticket = lastScreenSubmission;
             g_stepScreen = *step;
         }
-        if (rendered || emptyScreen)
-            g_pendingScreenImage = ScreenImage{g_shaderFrameIndex - 1, rendered};
+        if (rendered || emptyScreen) {
+            const bool intentionallyEmpty = !g_splashActive && worldFrame && !worldFrame->HasScreenViews();
+            g_pendingScreenImage = ScreenImage{g_shaderFrameIndex - 1, rendered, rendered || intentionallyEmpty};
+        }
         if (particleWork)
             g_particleRuntime.NotifySubmission(true);
         return submitted;
@@ -1892,6 +1911,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE void infernux_web_frame(int present, int synchro
         }
         infernux::SceneManager::Instance().BindRuntimeFrameWork(g_frameWork);
         g_computeQueue->Collect();
+        if (!g_firstGameReady && g_firstGamePresentation.IsValid() &&
+            g_computeQueue->IsComplete(g_firstGamePresentation)) {
+            g_firstGameReady = true;
+            std::printf("INFERNUX_WEB_FIRST_FRAME_READY\n");
+        }
         if (g_stepScreen && g_computeQueue->IsComplete(g_stepScreen->ticket)) {
             FinishScreenStep(*g_stepScreen);
             g_stepScreen.reset();

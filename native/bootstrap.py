@@ -1312,7 +1312,6 @@ def infernux_web_tick(delta_time: float) -> bool | None:
     if _frame_count == 1:
         print("INFERNUX_WEB_STARTUP_WARMUP_READY")
         print("INFERNUX_WEB_RUNTIME_ACTIVE")
-        print("INFERNUX_WEB_FIRST_FRAME_READY")
     return False
 
 
