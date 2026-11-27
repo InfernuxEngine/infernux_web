@@ -25,7 +25,7 @@ class WebGpuComputeQueue final : public rhi::ComputeQueue
     [[nodiscard]] rhi::SubmissionTicket SubmitGraphics(const std::function<wgpu::CommandBuffer()> &record,
                                                        std::shared_ptr<void> retained = {},
                                                        std::shared_ptr<rhi::WorkCompletionReceipt> receipt = {});
-    void NotifyDeviceLost() noexcept { m_deviceLost = true; }
+    void NotifyDeviceLost() noexcept;
     void Wait(rhi::SubmissionTicket ticket) override;
     [[nodiscard]] bool WaitFor(rhi::SubmissionTicket ticket, uint64_t timeoutNanoseconds) override;
     [[nodiscard]] bool IsComplete(rhi::SubmissionTicket ticket) override;

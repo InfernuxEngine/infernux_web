@@ -14,13 +14,16 @@ class ComputeHost;
 namespace infernux
 {
 class FrameWorkOwner;
+class RhiSceneRenderer;
+class RhiScreenUIRenderer;
+} // namespace infernux
+namespace infernux::particle
+{
+class RhiParticleSystemManager;
 }
 
 namespace infernux::web
 {
-class WebParticleRuntime;
-class WebScreenUIRenderer;
-class WebSceneRenderer;
 struct WebGraphServices
 {
     GraphEventInterests interests;
@@ -31,9 +34,9 @@ struct WebGraphServices
 
 PyMODINIT_FUNC PyInit__InfernuxWebHost();
 
-void InfernuxWebSetParticleRuntime(infernux::web::WebParticleRuntime *runtime) noexcept;
-void InfernuxWebSetScreenUIRenderer(infernux::web::WebScreenUIRenderer *renderer) noexcept;
-void InfernuxWebSetSceneRenderer(infernux::web::WebSceneRenderer *renderer) noexcept;
+void InfernuxWebSetParticleRuntime(infernux::particle::RhiParticleSystemManager *runtime) noexcept;
+void InfernuxWebSetScreenUIRenderer(infernux::RhiScreenUIRenderer *renderer) noexcept;
+void InfernuxWebSetSceneRenderer(infernux::RhiSceneRenderer *renderer) noexcept;
 void InfernuxWebSetGraphServices(infernux::web::WebGraphServices *services) noexcept;
 void InfernuxWebSetComputeHost(infernux::rhi::ComputeHost *host) noexcept;
 void InfernuxWebSetFrameWork(infernux::FrameWorkOwner *owner) noexcept;

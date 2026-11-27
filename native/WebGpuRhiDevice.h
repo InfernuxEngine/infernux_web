@@ -37,11 +37,25 @@ struct WebGpuRasterPass
 
 struct WebGpuGraphicsCommandContext final
 {
+    struct BoundVertexBuffer final
+    {
+        rhi::BufferHandle buffer;
+        uint64_t offset = 0;
+        uint64_t byteSize = 0;
+        bool valid = false;
+    };
+
     WebGpuRhiDevice *device = nullptr;
     wgpu::RenderPassEncoder pass;
     rhi::GraphicsPipelineHandle pipeline;
     std::array<rhi::BindGroupHandle, rhi::GraphicsPipelineDesc::MaxBindingLayouts> groups{};
     std::array<std::optional<uint32_t>, rhi::GraphicsPipelineDesc::MaxBindingLayouts> groupOffsets{};
+    std::array<BoundVertexBuffer, rhi::VertexInputLayout::MaxBuffers> vertexBuffers{};
+    rhi::BufferHandle indexBuffer;
+    rhi::IndexFormat indexFormat = rhi::IndexFormat::Uint16;
+    uint64_t indexOffset = 0;
+    uint64_t indexByteSize = 0;
+    bool indexBound = false;
     wgpu::Buffer pushConstantBuffer;
     uint32_t pushConstantBytes = 0;
 };
@@ -64,6 +78,12 @@ struct WebGpuTransferCommandContext final
     uint64_t uploadAllocations = 0;
 };
 
+struct WebGpuCommandEncoderContext final
+{
+    WebGpuRhiDevice *device = nullptr;
+    wgpu::CommandEncoder encoder;
+};
+
 class WebGpuRhiDevice final : public rhi::Device
 {
   public:
@@ -84,13 +104,13 @@ class WebGpuRhiDevice final : public rhi::Device
 
     [[nodiscard]] rhi::BufferHandle CreateBuffer(const rhi::BufferDesc &desc) override;
     [[nodiscard]] rhi::TextureHandle CreateTexture(const rhi::TextureDesc &desc) override;
-    [[nodiscard]] bool GetTextureDesc(rhi::TextureHandle handle, rhi::TextureDesc &desc) const noexcept;
+    [[nodiscard]] bool GetTextureDesc(rhi::TextureHandle handle, rhi::TextureDesc &desc) const noexcept override;
     [[nodiscard]] rhi::TextureViewHandle CreateTextureView(const rhi::TextureViewDesc &desc) override;
     [[nodiscard]] rhi::SamplerHandle CreateSampler(const rhi::SamplerDesc &desc) override;
     [[nodiscard]] rhi::ShaderModuleHandle CreateShaderModule(const rhi::ShaderModuleDesc &desc) override;
     [[nodiscard]] rhi::BindingLayoutHandle CreateBindingLayout(const rhi::BindingLayoutDesc &desc) override;
-    [[nodiscard]] rhi::BindingLayoutHandle CreateBindingLayout(const rhi::BindingLayoutDesc &desc,
-                                                              std::optional<uint32_t> dynamicUniformBinding);
+    [[nodiscard]] rhi::BindingLayoutHandle
+    CreateBindingLayout(const rhi::BindingLayoutDesc &desc, std::optional<uint32_t> dynamicUniformBinding) override;
     [[nodiscard]] rhi::BindGroupHandle CreateBindGroup(const rhi::BindGroupDesc &desc) override;
     [[nodiscard]] rhi::GraphicsPipelineHandle CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc) override;
     [[nodiscard]] rhi::ComputePipelineHandle CreateComputePipeline(const rhi::ComputePipelineDesc &desc) override;
@@ -98,7 +118,7 @@ class WebGpuRhiDevice final : public rhi::Device
     bool WriteBuffer(rhi::BufferHandle handle, uint64_t offset, const void *data, uint64_t byteSize) override;
     /// Queue imported mip payloads before subsequent draws. Browser queue writes
     /// capture their input bytes immediately; no CPU completion wait is needed.
-    [[nodiscard]] std::shared_ptr<rhi::TextureResource> UploadTexture(const rhi::TextureUploadRequest &request);
+    [[nodiscard]] std::shared_ptr<rhi::TextureResource> UploadTexture(const rhi::TextureUploadRequest &request) override;
     [[nodiscard]] bool ReadBuffer(rhi::BufferHandle handle, uint64_t offset, void *data, uint64_t byteSize) override;
 
     void Release(rhi::BufferHandle handle) noexcept override;
@@ -112,6 +132,8 @@ class WebGpuRhiDevice final : public rhi::Device
     void Release(rhi::ComputePipelineHandle handle) noexcept override;
 
     void PrepareRasterPass(const rhi::RasterPassDescription &description, WebGpuRasterPass &result) const;
+    [[nodiscard]] rhi::CommandEncoder MakeCommandEncoder(WebGpuCommandEncoderContext &context,
+                                                         wgpu::CommandEncoder encoder) noexcept;
     [[nodiscard]] rhi::GraphicsCommandEncoder MakeGraphicsCommandEncoder(WebGpuGraphicsCommandContext &context,
                                                                          wgpu::RenderPassEncoder pass) noexcept;
     [[nodiscard]] rhi::ComputeCommandEncoder MakeComputeCommandEncoder(WebGpuComputeCommandContext &context,
@@ -143,6 +165,8 @@ class WebGpuRhiDevice final : public rhi::Device
     {
         wgpu::Buffer buffer;
         uint64_t byteSize = 0;
+        wgpu::BufferUsage usage = wgpu::BufferUsage::None;
+        bool recyclableReadback = false;
     };
 
     struct TexturePayload final
@@ -182,6 +206,7 @@ class WebGpuRhiDevice final : public rhi::Device
     {
         wgpu::RenderPipeline pipeline;
         std::array<wgpu::BindGroupLayout, rhi::GraphicsPipelineDesc::MaxBindingLayouts> layouts{};
+        std::array<rhi::BindingLayoutHandle, rhi::GraphicsPipelineDesc::MaxBindingLayouts> layoutHandles{};
         uint32_t layoutCount = 0;
         uint32_t pushConstantBytes = 0;
         bool rootHasResources = false;
@@ -192,6 +217,7 @@ class WebGpuRhiDevice final : public rhi::Device
     {
         wgpu::ComputePipeline pipeline;
         std::array<wgpu::BindGroupLayout, rhi::ComputePipelineDesc::MaxBindingLayouts> layouts{};
+        std::array<rhi::BindingLayoutHandle, rhi::ComputePipelineDesc::MaxBindingLayouts> layoutHandles{};
         uint32_t layoutCount = 0;
         uint32_t pushConstantBytes = 0;
         bool rootHasResources = false;
@@ -231,6 +257,13 @@ class WebGpuRhiDevice final : public rhi::Device
     static void BindGroupDynamic(void *context, rhi::GraphicsPipelineHandle pipeline, uint32_t setIndex,
                                  rhi::BindGroupHandle group, uint32_t offset);
     static void SetScissor(void *context, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+    static void SetViewport(void *context, float x, float y, float width, float height, float minDepth,
+                            float maxDepth);
+    static void BeginRasterPass(void *context, const rhi::RasterPassDescription &description, const char *label,
+                                void *callbackContext, rhi::CommandEncoder::RasterCallback callback);
+    static void BeginComputePass(void *context, const char *label, void *callbackContext,
+                                 rhi::CommandEncoder::ComputeCallback callback);
+    static void RecordTransfer(void *context, void *callbackContext, rhi::CommandEncoder::TransferCallback callback);
     static void PushConstants(void *context, rhi::GraphicsPipelineHandle pipeline, rhi::ShaderStage stages,
                               uint32_t byteSize, const void *data);
     static void Draw(void *context, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,
@@ -275,6 +308,7 @@ class WebGpuRhiDevice final : public rhi::Device
     static const rhi::GraphicsCommandEncoder::Dispatch s_graphicsDispatch;
     static const rhi::ComputeCommandEncoder::DispatchTable s_computeDispatch;
     static const rhi::TransferCommandEncoder::DispatchTable s_transferDispatch;
+    static const rhi::CommandEncoder::DispatchTable s_commandDispatch;
 
     rhi::DeviceId m_deviceId = rhi::InvalidDeviceId;
     wgpu::Device m_device;
@@ -284,6 +318,7 @@ class WebGpuRhiDevice final : public rhi::Device
     std::string m_lastError;
 
     std::vector<Slot<BufferPayload>> m_buffers;
+    std::vector<BufferPayload> m_readbackPool;
     std::vector<Slot<TexturePayload>> m_textures;
     std::vector<Slot<TextureViewPayload>> m_textureViews;
     std::vector<Slot<SamplerPayload>> m_samplers;

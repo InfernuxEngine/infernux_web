@@ -211,22 +211,34 @@ add_executable(InfernuxWebPlayerHost
     InfernuxWebHostModule.cpp
     WebGpuRhiDevice.cpp
     WebGpuComputeQueue.cpp
-    WebParticleRuntime.cpp
-    WebRenderGraph.cpp
-    WebIndexPacking.cpp
-    WebTextureUpload.cpp
-    WebSceneRenderer.cpp
-    WebScreenUIRenderer.cpp
-    WebUIMaterialCache.cpp
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/MeshIndexPacking.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/TextureCompatibility.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/RenderGraphRegionCopy.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/RhiRenderGraph.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/RenderViewCapture.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/RhiSceneRenderer.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/RhiSceneRendererDraw.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/gui/RhiUIMaterialCache.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/gui/RhiScreenUIRenderer.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/gui/InxTextLayout.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/gui/InxTextGeometry.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleComputeProgram.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuBounds.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuContactRuntime.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuContinuationRuntime.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuCuller.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuDrawRegistry.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuMigrator.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuRibbonTopology.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuRuntime.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuRenderer.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuGraphicsProgram.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuSorter.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuSpawnDomain.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleGpuSurfaceBinding.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/ParticleMeshPacking.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/RhiParticleSystemManager.cpp"
+    "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/particle/RhiParticleViewExecutor.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/FullscreenRenderer.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/TextureUploadBuilder.cpp"
     "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/infernux/function/renderer/CommandBuffer.cpp"
@@ -358,6 +370,7 @@ if(INFERNUX_WEB_BUILD_NATIVE_MODULE_PROBE OR
     list(FILTER _web_scene_binding_sources INCLUDE REGEX "/BindingScene[^/]*\\.cpp$")
     set(_web_runtime_binding_sources
         "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/bindings/python/BindingModule.cpp"
+        "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/bindings/python/ParticlePythonDecode.cpp"
         "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/bindings/python/BindingShaderCompiler.cpp"
         "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/bindings/python/BindingRuntimeNumerics.cpp"
         "${INFERNUX_ENGINE_SOURCE_ROOT}/cpp/bindings/python/BindingAnimationCurve.cpp"
@@ -467,13 +480,14 @@ if(INFERNUX_WEB_BUILD_NATIVE_MODULE_PROBE OR
             INFERNUX_RUNTIME_MINIMAL_HOST=1
             INFERNUX_SINGLE_THREADED_RUNTIME=1
             JPH_OBJECT_STREAM
+            STBIR_NO_SIMD
         )
         if(INFERNUX_WEB_LINK_ENGINE_RUNTIME)
             # Every object that can throw across the embedded Python boundary
             # must use the same Wasm EH ABI as the host executable.  Applying
             # the flag only to the final target leaves scene/resource objects
             # built with a different unwinder and aborts in __cxa_begin_catch.
-            target_compile_options(${_web_binding_probe} PRIVATE "-fwasm-exceptions")
+            target_compile_options(${_web_binding_probe} PRIVATE "-fwasm-exceptions" "-msimd128")
         endif()
     endforeach()
     target_compile_definitions(InfernuxWebRuntimeBindingsProbe PRIVATE
@@ -491,6 +505,8 @@ if(INFERNUX_WEB_BUILD_NATIVE_MODULE_PROBE OR
         set(USE_TZCNT OFF CACHE BOOL "" FORCE)
         set(USE_F16C OFF CACHE BOOL "" FORCE)
         set(USE_FMADD OFF CACHE BOOL "" FORCE)
+        set(USE_WASM_SIMD ON CACHE BOOL "" FORCE)
+        set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
         # Must match external/CMakeLists.txt so wasm physics stays trajectory-
         # compatible with desktop/Android builds.
         set(CROSS_PLATFORM_DETERMINISTIC ON CACHE BOOL "" FORCE)
@@ -541,7 +557,7 @@ if(INFERNUX_WEB_BUILD_NATIVE_MODULE_PROBE OR
     endif()
 endif()
 
-target_compile_options(InfernuxWebPlayerHost PRIVATE "${_webgpu_port}")
+target_compile_options(InfernuxWebPlayerHost PRIVATE "${_webgpu_port}" "-msimd128")
 if(INFERNUX_WEB_LINK_ENGINE_RUNTIME)
     # Scene loading crosses the embedded Python C API and native scene
     # deserializers. Keep C++ exceptions enabled at this boundary so a

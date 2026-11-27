@@ -17,6 +17,20 @@ namespace infernux::web
 namespace
 {
 
+EM_ASYNC_JS(void, WaitForReadback, (uintptr_t token), {
+    const waiters = Module.infernuxReadbackWaiters ??= new Map();
+    await new Promise(resolve => waiters.set(token, resolve));
+});
+
+EM_JS(void, SignalReadback, (uintptr_t token), {
+    const waiters = Module.infernuxReadbackWaiters;
+    const resolve = waiters?.get(token);
+    if (resolve) {
+        waiters.delete(token);
+        resolve();
+    }
+});
+
 wgpu::ShaderStage ToWebShaderStage(rhi::ShaderStage stages)
 {
     wgpu::ShaderStage result = wgpu::ShaderStage::None;
@@ -317,7 +331,7 @@ const rhi::GraphicsCommandEncoder::Dispatch WebGpuRhiDevice::s_graphicsDispatch 
     &WebGpuRhiDevice::DrawIndirect,        &WebGpuRhiDevice::BindVertexBuffer,
     &WebGpuRhiDevice::BindIndexBuffer,     &WebGpuRhiDevice::DrawIndexed,
     &WebGpuRhiDevice::DrawIndexedIndirect, &WebGpuRhiDevice::BindGroupDynamic,
-    &WebGpuRhiDevice::SetScissor,
+    &WebGpuRhiDevice::SetScissor,          &WebGpuRhiDevice::SetViewport,
 };
 
 const rhi::ComputeCommandEncoder::DispatchTable WebGpuRhiDevice::s_computeDispatch = {
@@ -330,6 +344,12 @@ const rhi::TransferCommandEncoder::DispatchTable WebGpuRhiDevice::s_transferDisp
     &WebGpuRhiDevice::CopyBuffer,          &WebGpuRhiDevice::CopyTexture,  &WebGpuRhiDevice::ResolveTexture,
     &WebGpuRhiDevice::FillBuffer,          &WebGpuRhiDevice::UpdateBuffer, &WebGpuRhiDevice::CopyTextureToBuffer,
     &WebGpuRhiDevice::CopyBufferToTexture,
+};
+
+const rhi::CommandEncoder::DispatchTable WebGpuRhiDevice::s_commandDispatch = {
+    &WebGpuRhiDevice::BeginRasterPass,
+    &WebGpuRhiDevice::BeginComputePass,
+    &WebGpuRhiDevice::RecordTransfer,
 };
 
 WebGpuRhiDevice::WebGpuRhiDevice(wgpu::Device device, wgpu::Queue queue, uint32_t maxStorageBuffersPerStage)
@@ -369,6 +389,7 @@ WebGpuRhiDevice::WebGpuRhiDevice(wgpu::Device device, wgpu::Queue queue, uint32_
     std::copy_n(portable.maxWorkgroupSize, 3, m_capabilities.limits.maxComputeWorkgroupSize);
     std::fill_n(m_capabilities.limits.maxComputeWorkgroupCount, 3, limits.maxComputeWorkgroupsPerDimension);
     m_capabilities.limits.maxComputeWorkgroupInvocations = portable.maxWorkgroupInvocations;
+    m_capabilities.limits.maxComputeWorkgroupStorageSize = limits.maxComputeWorkgroupStorageSize;
     // No synchronous readback, numeric extensions, external-memory export or
     // bindless table is implemented by the browser adapter. Their caps stay false.
 
@@ -517,6 +538,16 @@ rhi::BufferHandle WebGpuRhiDevice::CreateBuffer(const rhi::BufferDesc &desc)
         SetError("WebGPU buffer has no usable flags");
         return {};
     }
+    if (desc.memory == rhi::BufferMemory::Readback && desc.initialDataBytes == 0) {
+        for (size_t index = m_readbackPool.size(); index-- > 0;) {
+            if (m_readbackPool[index].byteSize == desc.byteSize && m_readbackPool[index].usage == native.usage) {
+                auto recycled = std::move(m_readbackPool[index]);
+                recycled.recyclableReadback = false;
+                m_readbackPool.erase(m_readbackPool.begin() + static_cast<std::ptrdiff_t>(index));
+                return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, std::move(recycled));
+            }
+        }
+    }
     auto buffer = m_device.CreateBuffer(&native);
     if (!buffer) {
         SetError("WebGPU failed to create buffer");
@@ -524,7 +555,7 @@ rhi::BufferHandle WebGpuRhiDevice::CreateBuffer(const rhi::BufferDesc &desc)
     }
     if (desc.initialDataBytes > 0)
         m_queue.WriteBuffer(buffer, 0, desc.initialData, static_cast<size_t>(desc.initialDataBytes));
-    return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, {std::move(buffer), desc.byteSize});
+    return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, {std::move(buffer), desc.byteSize, native.usage, false});
 }
 
 rhi::TextureHandle WebGpuRhiDevice::CreateTexture(const rhi::TextureDesc &desc)
@@ -696,9 +727,9 @@ wgpu::BindGroupLayout WebGpuRhiDevice::CreateNativeBindingLayout(const rhi::Bind
     entries.reserve(desc.entryCount * 2 + (includePushConstant ? 1 : 0));
     for (uint32_t index = 0; index < desc.entryCount; ++index) {
         const auto &source = desc.entries[index];
-        const bool dynamicRoot = dynamicUniformBinding == WebPushConstantBinding &&
-                                 source.binding == WebPushConstantBinding &&
-                                 source.type == rhi::BindingType::UniformBuffer;
+        const bool isDynamicUniform =
+            dynamicUniformBinding == source.binding && source.type == rhi::BindingType::UniformBuffer;
+        const bool dynamicRoot = isDynamicUniform && source.binding == WebPushConstantBinding;
         if (source.count != 1 || (source.binding >= WebSamplerBindingBase && !dynamicRoot)) {
             SetError("WebGPU binding arrays and reserved bindings are not supported by this ABI");
             return {};
@@ -710,7 +741,7 @@ wgpu::BindGroupLayout WebGpuRhiDevice::CreateNativeBindingLayout(const rhi::Bind
         case rhi::BindingType::UniformBuffer:
             entry.buffer.type = wgpu::BufferBindingType::Uniform;
             entry.buffer.minBindingSize = source.minBufferBindingSize;
-            entry.buffer.hasDynamicOffset = dynamicRoot;
+            entry.buffer.hasDynamicOffset = isDynamicUniform;
             break;
         case rhi::BindingType::StorageBuffer:
             entry.buffer.type =
@@ -903,6 +934,7 @@ rhi::GraphicsPipelineHandle WebGpuRhiDevice::CreateGraphicsPipeline(const rhi::G
             SetError("invalid WebGPU graphics binding layout");
             return {};
         }
+        payload.layoutHandles[index] = desc.bindingLayouts[index];
         if (index == WebPushConstantGroup)
             payload.rootHasResources = layout->desc.entryCount != 0;
         payload.layouts[index] = index == WebPushConstantGroup && desc.pushConstantBytes > 0
@@ -1024,6 +1056,7 @@ rhi::ComputePipelineHandle WebGpuRhiDevice::CreateComputePipeline(const rhi::Com
             SetError("invalid WebGPU compute binding layout");
             return {};
         }
+        payload.layoutHandles[index] = desc.bindingLayouts[index];
         if (index == WebPushConstantGroup)
             payload.rootHasResources = layout->desc.entryCount != 0;
         payload.layouts[index] = index == WebPushConstantGroup && desc.pushConstantBytes > 0
@@ -1078,13 +1111,15 @@ bool WebGpuRhiDevice::ReadBuffer(rhi::BufferHandle handle, uint64_t offset, void
     const auto mapBytes = byteSize + offset - mapOffset;
     wgpu::MapAsyncStatus status = wgpu::MapAsyncStatus::Error;
     bool ready = false;
+    const auto token = reinterpret_cast<uintptr_t>(&ready);
     buffer.MapAsync(wgpu::MapMode::Read, mapOffset, mapBytes, wgpu::CallbackMode::AllowSpontaneous,
-                    [&](wgpu::MapAsyncStatus value, wgpu::StringView) {
+                    [&, token](wgpu::MapAsyncStatus value, wgpu::StringView) {
                         status = value;
                         ready = true;
+                        SignalReadback(token);
                     });
-    while (!ready)
-        emscripten_sleep(0);
+    if (!ready)
+        WaitForReadback(token);
     if (status != wgpu::MapAsyncStatus::Success) {
         SetError("WebGPU readback mapping failed");
         return false;
@@ -1094,9 +1129,25 @@ bool WebGpuRhiDevice::ReadBuffer(rhi::BufferHandle handle, uint64_t offset, void
     if (copied)
         std::memcpy(data, mapped + offset - mapOffset, static_cast<size_t>(byteSize));
     buffer.Unmap();
-    if (!copied)
+    if (!copied) {
         SetError("WebGPU mapped readback copy failed");
-    return copied;
+        return false;
+    }
+    if (auto *livePayload = Resolve(m_buffers, handle))
+        livePayload->recyclableReadback = true;
+    return true;
+}
+
+void WebGpuRhiDevice::Release(rhi::BufferHandle handle) noexcept
+{
+    if (auto *payload = Resolve(m_buffers, handle)) {
+        constexpr size_t kMaxPooledReadbackBuffers = 16;
+        if (payload->recyclableReadback && m_readbackPool.size() < kMaxPooledReadbackBuffers) {
+            payload->recyclableReadback = false;
+            m_readbackPool.push_back({std::move(payload->buffer), payload->byteSize, payload->usage, false});
+        }
+    }
+    ReleaseSlot(m_buffers, m_freeBuffer, handle);
 }
 
 #define INFERNUX_WEB_RELEASE(Type, member, freeMember)                                                                 \
@@ -1105,7 +1156,6 @@ bool WebGpuRhiDevice::ReadBuffer(rhi::BufferHandle handle, uint64_t offset, void
         ReleaseSlot(member, freeMember, handle);                                                                       \
     }
 
-INFERNUX_WEB_RELEASE(Buffer, m_buffers, m_freeBuffer)
 INFERNUX_WEB_RELEASE(Texture, m_textures, m_freeTexture)
 INFERNUX_WEB_RELEASE(TextureView, m_textureViews, m_freeTextureView)
 INFERNUX_WEB_RELEASE(Sampler, m_samplers, m_freeSampler)
@@ -1166,6 +1216,15 @@ void WebGpuRhiDevice::PrepareRasterPass(const rhi::RasterPassDescription &descri
     }
 }
 
+rhi::CommandEncoder WebGpuRhiDevice::MakeCommandEncoder(WebGpuCommandEncoderContext &context,
+                                                        wgpu::CommandEncoder encoder) noexcept
+{
+    context = {};
+    context.device = this;
+    context.encoder = std::move(encoder);
+    return {&context, &s_commandDispatch};
+}
+
 rhi::GraphicsCommandEncoder WebGpuRhiDevice::MakeGraphicsCommandEncoder(WebGpuGraphicsCommandContext &context,
                                                                         wgpu::RenderPassEncoder pass) noexcept
 {
@@ -1191,6 +1250,47 @@ rhi::TransferCommandEncoder WebGpuRhiDevice::MakeTransferCommandEncoder(WebGpuTr
     context.device = this;
     context.encoder = std::move(encoder);
     return {&context, &s_transferDispatch};
+}
+
+void WebGpuRhiDevice::BeginRasterPass(void *raw, const rhi::RasterPassDescription &description, const char *label,
+                                      void *callbackContext, rhi::CommandEncoder::RasterCallback callback)
+{
+    auto &context = *static_cast<WebGpuCommandEncoderContext *>(raw);
+    if (!context.device || !context.encoder || !callback)
+        return;
+    WebGpuRasterPass native;
+    context.device->PrepareRasterPass(description, native);
+    native.descriptor.label = label;
+    auto pass = context.encoder.BeginRenderPass(&native.descriptor);
+    WebGpuGraphicsCommandContext graphicsContext;
+    const auto commands = context.device->MakeGraphicsCommandEncoder(graphicsContext, pass);
+    callback(callbackContext, commands);
+    pass.End();
+}
+
+void WebGpuRhiDevice::BeginComputePass(void *raw, const char *label, void *callbackContext,
+                                       rhi::CommandEncoder::ComputeCallback callback)
+{
+    auto &context = *static_cast<WebGpuCommandEncoderContext *>(raw);
+    if (!context.device || !context.encoder || !callback)
+        return;
+    wgpu::ComputePassDescriptor native;
+    native.label = label;
+    auto pass = context.encoder.BeginComputePass(&native);
+    WebGpuComputeCommandContext computeContext;
+    const auto commands = context.device->MakeComputeCommandEncoder(computeContext, pass);
+    callback(callbackContext, commands);
+    pass.End();
+}
+
+void WebGpuRhiDevice::RecordTransfer(void *raw, void *callbackContext, rhi::CommandEncoder::TransferCallback callback)
+{
+    auto &context = *static_cast<WebGpuCommandEncoderContext *>(raw);
+    if (!context.device || !context.encoder || !callback)
+        return;
+    WebGpuTransferCommandContext transferContext;
+    const auto commands = context.device->MakeTransferCommandEncoder(transferContext, context.encoder);
+    callback(callbackContext, commands);
 }
 
 wgpu::Buffer WebGpuRhiDevice::GetNativeBuffer(rhi::BufferHandle handle) const noexcept
@@ -1277,8 +1377,15 @@ void WebGpuRhiDevice::BindPipeline(void *raw, rhi::GraphicsPipelineHandle pipeli
     context.pipeline = pipeline;
     context.pass.SetPipeline(payload->pipeline);
     context.pass.SetStencilReference(payload->stencilReference);
-    for (uint32_t index = 0; index < payload->layoutCount; ++index)
+    for (uint32_t index = 0; index < payload->layoutCount; ++index) {
+        const auto *group = context.device->Resolve(context.device->m_bindGroups, context.groups[index]);
+        if (group && payload->layoutHandles[index].IsValid() && group->desc.layout != payload->layoutHandles[index]) {
+            context.groups[index] = {};
+            context.groupOffsets[index].reset();
+            continue;
+        }
         context.device->BindGraphicsGroup(context, index);
+    }
 }
 
 void WebGpuRhiDevice::BindGroup(void *raw, rhi::GraphicsPipelineHandle pipeline, uint32_t setIndex,
@@ -1312,6 +1419,12 @@ void WebGpuRhiDevice::SetScissor(void *raw, uint32_t x, uint32_t y, uint32_t wid
     static_cast<WebGpuGraphicsCommandContext *>(raw)->pass.SetScissorRect(x, y, width, height);
 }
 
+void WebGpuRhiDevice::SetViewport(void *raw, float x, float y, float width, float height, float minDepth,
+                                  float maxDepth)
+{
+    static_cast<WebGpuGraphicsCommandContext *>(raw)->pass.SetViewport(x, y, width, height, minDepth, maxDepth);
+}
+
 void WebGpuRhiDevice::PushConstants(void *raw, rhi::GraphicsPipelineHandle pipeline, rhi::ShaderStage,
                                     uint32_t byteSize, const void *data)
 {
@@ -1336,7 +1449,14 @@ void WebGpuRhiDevice::BindVertexBuffer(void *raw, uint32_t slot, rhi::BufferHand
     auto &context = *static_cast<WebGpuGraphicsCommandContext *>(raw);
     const auto *buffer = context.device->Resolve(context.device->m_buffers, handle);
     assert(buffer);
-    context.pass.SetVertexBuffer(slot, buffer->buffer, offset, byteSize ? byteSize : buffer->byteSize - offset);
+    const uint64_t resolvedSize = byteSize ? byteSize : buffer->byteSize - offset;
+    if (slot < context.vertexBuffers.size()) {
+        auto &bound = context.vertexBuffers[slot];
+        if (bound.valid && bound.buffer == handle && bound.offset == offset && bound.byteSize == resolvedSize)
+            return;
+        bound = {handle, offset, resolvedSize, true};
+    }
+    context.pass.SetVertexBuffer(slot, buffer->buffer, offset, resolvedSize);
 }
 
 void WebGpuRhiDevice::BindIndexBuffer(void *raw, rhi::BufferHandle handle, rhi::IndexFormat format, uint64_t offset,
@@ -1345,9 +1465,18 @@ void WebGpuRhiDevice::BindIndexBuffer(void *raw, rhi::BufferHandle handle, rhi::
     auto &context = *static_cast<WebGpuGraphicsCommandContext *>(raw);
     const auto *buffer = context.device->Resolve(context.device->m_buffers, handle);
     assert(buffer);
+    const uint64_t resolvedSize = byteSize ? byteSize : buffer->byteSize - offset;
+    if (context.indexBound && context.indexBuffer == handle && context.indexFormat == format &&
+        context.indexOffset == offset && context.indexByteSize == resolvedSize)
+        return;
+    context.indexBuffer = handle;
+    context.indexFormat = format;
+    context.indexOffset = offset;
+    context.indexByteSize = resolvedSize;
+    context.indexBound = true;
     context.pass.SetIndexBuffer(
         buffer->buffer, format == rhi::IndexFormat::Uint16 ? wgpu::IndexFormat::Uint16 : wgpu::IndexFormat::Uint32,
-        offset, byteSize ? byteSize : buffer->byteSize - offset);
+        offset, resolvedSize);
 }
 
 void WebGpuRhiDevice::DrawIndexed(void *raw, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex,
@@ -1381,13 +1510,21 @@ void WebGpuRhiDevice::DrawIndirect(void *raw, rhi::BufferHandle arguments, uint6
 void WebGpuRhiDevice::BindComputePipeline(void *raw, rhi::ComputePipelineHandle pipeline)
 {
     auto &context = *static_cast<WebGpuComputeCommandContext *>(raw);
+    if (context.pipeline == pipeline)
+        return;
     const auto *payload = context.device->Resolve(context.device->m_computePipelines, pipeline);
     if (!payload)
         return;
     context.pipeline = pipeline;
     context.pass.SetPipeline(payload->pipeline);
-    for (uint32_t index = 0; index < payload->layoutCount; ++index)
+    for (uint32_t index = 0; index < payload->layoutCount; ++index) {
+        const auto *group = context.device->Resolve(context.device->m_bindGroups, context.groups[index]);
+        if (group && payload->layoutHandles[index].IsValid() && group->desc.layout != payload->layoutHandles[index]) {
+            context.groups[index] = {};
+            continue;
+        }
         context.device->BindComputeGroup(context, index);
+    }
 }
 
 bool WebGpuRhiDevice::CanRecordCompute(void *raw, rhi::ComputePipelineHandle pipeline, rhi::BindGroupHandle group)
@@ -1405,6 +1542,10 @@ void WebGpuRhiDevice::BindComputeGroup(void *raw, rhi::ComputePipelineHandle pip
 {
     auto &context = *static_cast<WebGpuComputeCommandContext *>(raw);
     if (pipeline != context.pipeline || setIndex >= context.groups.size())
+        return;
+    const auto *payload = context.device->Resolve(context.device->m_computePipelines, pipeline);
+    if (context.groups[setIndex] == group &&
+        !(setIndex == WebPushConstantGroup && payload && payload->pushConstantBytes > 0))
         return;
     context.groups[setIndex] = group;
     context.device->BindComputeGroup(context, setIndex);

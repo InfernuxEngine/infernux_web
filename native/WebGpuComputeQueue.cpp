@@ -11,6 +11,34 @@ namespace infernux::web
 {
 namespace
 {
+// clang-format off
+EM_ASYNC_JS(void, WaitForQueueEvent, (double timeoutMs), {
+    const waiters = Module.infernuxQueueWaiters ??= new Set();
+    await new Promise(resolve => {
+        let timer = 0;
+        const done = () => {
+            if (timer) clearTimeout(timer);
+            waiters.delete(done);
+            resolve();
+        };
+        waiters.add(done);
+        if (timeoutMs >= 0) {
+            timer = setTimeout(done, timeoutMs);
+        }
+    });
+});
+
+EM_JS(void, SignalQueueEvent, (), {
+    const waiters = Module.infernuxQueueWaiters;
+    if (waiters && waiters.size > 0) {
+        const snapshot = Array.from(waiters);
+        waiters.clear();
+        for (const resolve of snapshot) resolve();
+    }
+    Module.infernuxWakeFrame?.();
+});
+// clang-format on
+
 class RecordingContext final : public rhi::ComputeRecordingContext
 {
   public:
@@ -62,8 +90,8 @@ class RecordingContext final : public rhi::ComputeRecordingContext
     }
     void PipelineBarrier(rhi::PipelineStage, rhi::Access, rhi::PipelineStage, rhi::Access) override
     {
-        // End the current usage scope before a later transfer/compute scope.
-        EndCompute();
+        // WebGPU tracks a separate usage scope for each dispatch. Transfer()
+        // closes the pass before any copy, clear, or upload is recorded.
     }
     wgpu::CommandBuffer Finish()
     {
@@ -139,6 +167,8 @@ struct WebGpuComputeQueue::Completion
                     else if (type != wgpu::ErrorType::NoError)
                         value->error.assign(message.data, message.length);
                     value->validationDone = true;
+                    if (value->Ready())
+                        SignalQueueEvent();
                 });
         }
     };
@@ -161,8 +191,14 @@ WebGpuComputeQueue::~WebGpuComputeQueue()
     // Normal engine shutdown drains first; a lost device may complete with error.
     for (const auto &pending : m_pending)
         while (!pending->Ready() && !m_deviceLost)
-            emscripten_sleep(0);
+            WaitForQueueEvent(1.0);
     FailPending();
+}
+
+void WebGpuComputeQueue::NotifyDeviceLost() noexcept
+{
+    m_deviceLost = true;
+    SignalQueueEvent();
 }
 
 rhi::SubmissionTicket WebGpuComputeQueue::Submit(const Recorder &record, rhi::ComputeSubmissionResources resources)
@@ -235,6 +271,8 @@ rhi::SubmissionTicket WebGpuComputeQueue::Enqueue(const std::shared_ptr<Completi
                                                [completion](wgpu::QueueWorkDoneStatus status, wgpu::StringView) {
                                                    completion->status = status;
                                                    completion->commandsDone = true;
+                                                   if (completion->Ready())
+                                                       SignalQueueEvent();
                                                });
     return completion->ticket;
 }
@@ -257,18 +295,24 @@ bool WebGpuComputeQueue::WaitFor(rhi::SubmissionTicket ticket, uint64_t timeoutN
     Collect();
     if (ticket.serial <= m_completed)
         return true;
+    if (timeoutNanoseconds == 0)
+        return false;
     const auto begin = std::chrono::steady_clock::now();
     while (ticket.serial > m_completed) {
         const auto elapsed = std::chrono::steady_clock::now() - begin;
-        if (timeoutNanoseconds != std::numeric_limits<uint64_t>::max() &&
-            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()) >=
-                timeoutNanoseconds) {
-            RecordWait(std::chrono::duration<double, std::milli>(elapsed).count());
-            return false;
+        double waitMilliseconds = -1.0;
+        if (timeoutNanoseconds != std::numeric_limits<uint64_t>::max()) {
+            const auto elapsedNs =
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+            if (elapsedNs >= timeoutNanoseconds) {
+                RecordWait(std::chrono::duration<double, std::milli>(elapsed).count());
+                return false;
+            }
+            waitMilliseconds = static_cast<double>(timeoutNanoseconds - elapsedNs) * 1.0e-6;
         }
-        // JSPI yields the suspended caller to browser completion events.
-        // TrySubmit/Collect never sleep; only an explicit blocking API does.
-        emscripten_sleep(0);
+        // JSPI yields the suspended caller to browser completion events without
+        // incurring setTimeout nesting clamps when queue callbacks fire.
+        WaitForQueueEvent(waitMilliseconds);
         Collect();
     }
     RecordWait(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());

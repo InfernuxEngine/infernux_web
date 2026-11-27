@@ -2,12 +2,13 @@
 #include <Python.h>
 
 #include "InfernuxWebHostModule.h"
-#include "WebParticleRuntime.h"
-#include "WebScreenUIRenderer.h"
-#include "WebSceneRenderer.h"
 
+#include <bindings/python/ParticlePythonDecode.h>
 #include <core/threading/FrameWorkOwner.h>
+#include <function/renderer/RhiSceneRenderer.h>
 #include <function/renderer/gui/InxTextLayout.h>
+#include <function/renderer/gui/RhiScreenUIRenderer.h>
+#include <function/renderer/particle/RhiParticleSystemManager.h>
 #include <function/renderer/rhi/RhiComputeHost.h>
 #include <function/resources/InxTexture/InxTexture.h>
 #include <platform/filesystem/InxPack.h>
@@ -172,9 +173,9 @@ PyObject *CancelCapture(PyObject *, PyObject *value)
     return PyBool_FromLong(CancelCanvasCapture(static_cast<int>(id)));
 }
 
-infernux::web::WebParticleRuntime *g_particleRuntime = nullptr;
-infernux::web::WebScreenUIRenderer *g_screenUIRenderer = nullptr;
-infernux::web::WebSceneRenderer *g_sceneRenderer = nullptr;
+infernux::particle::RhiParticleSystemManager *g_particleRuntime = nullptr;
+infernux::RhiScreenUIRenderer *g_screenUIRenderer = nullptr;
+infernux::RhiSceneRenderer *g_sceneRenderer = nullptr;
 infernux::web::WebGraphServices *g_graphServices = nullptr;
 infernux::rhi::ComputeHost *g_computeHost = nullptr;
 infernux::FrameWorkOwner *g_frameWork = nullptr;
@@ -432,12 +433,9 @@ PyObject *ConfigurePhysics(PyObject *, PyObject *arguments)
 }
 
 #if defined(INFERNUX_WEB_ENGINE_RUNTIME)
-PyObject *ParticlePublicationResult(std::string error)
+PyObject *ParticlePublicationResult(infernux::particle::GpuParticlePublicationStatus status, const std::string &error)
 {
-    using infernux::particle::GpuParticlePublicationStatus;
     try {
-        const auto status =
-            error.empty() ? GpuParticlePublicationStatus::Published : GpuParticlePublicationStatus::Failed;
         return pybind11::make_tuple(status, error).release().ptr();
     } catch (pybind11::error_already_set &failure) {
         failure.restore();
@@ -455,9 +453,23 @@ PyObject *ReplaceGpuParticleGraph(PyObject *, PyObject *arguments)
     PyObject *removeIds = nullptr;
     if (!PyArg_ParseTuple(arguments, "KOO:_replace_gpu_particle_graph", &graphId, &programs, &removeIds))
         return nullptr;
-    return ParticlePublicationResult(
-        g_particleRuntime ? g_particleRuntime->ReplaceGraph(static_cast<uint64_t>(graphId), programs, removeIds)
-                          : "WebGPU particle runtime is not initialized");
+    if (!g_particleRuntime) {
+        return ParticlePublicationResult(infernux::particle::GpuParticlePublicationStatus::Failed,
+                                         "WebGPU particle runtime is not initialized");
+    }
+    try {
+        infernux::particle::GpuParticleGraphProgram graph;
+        graph.graphInstanceId = static_cast<uint64_t>(graphId);
+        graph.emitters = infernux::infernux_binding::DecodeGpuParticleEmitterPrograms(
+            pybind11::reinterpret_borrow<pybind11::sequence>(programs), infernux::ShaderCodeTarget::Wgsl);
+        graph.removeEmitterIds = pybind11::cast<std::vector<uint64_t>>(pybind11::handle(removeIds));
+        std::string error;
+        const auto status = g_particleRuntime->ApplyGraph(graph, &error);
+        return ParticlePublicationResult(status, error);
+    } catch (const std::exception &error) {
+        PyErr_Clear();
+        return ParticlePublicationResult(infernux::particle::GpuParticlePublicationStatus::Failed, error.what());
+    }
 }
 
 PyObject *ReplaceGpuParticleGraphs(PyObject *, PyObject *arguments)
@@ -465,8 +477,20 @@ PyObject *ReplaceGpuParticleGraphs(PyObject *, PyObject *arguments)
     PyObject *graphs = nullptr;
     if (!PyArg_ParseTuple(arguments, "O:_replace_gpu_particle_graphs", &graphs))
         return nullptr;
-    return ParticlePublicationResult(g_particleRuntime ? g_particleRuntime->ReplaceGraphs(graphs)
-                                                       : "WebGPU particle runtime is not initialized");
+    if (!g_particleRuntime) {
+        return ParticlePublicationResult(infernux::particle::GpuParticlePublicationStatus::Failed,
+                                         "WebGPU particle runtime is not initialized");
+    }
+    try {
+        const auto decoded = infernux::infernux_binding::DecodeGpuParticleGraphBatch(
+            pybind11::reinterpret_borrow<pybind11::sequence>(graphs), infernux::ShaderCodeTarget::Wgsl);
+        std::string error;
+        const auto status = g_particleRuntime->ApplyGraphs(decoded, &error);
+        return ParticlePublicationResult(status, error);
+    } catch (const std::exception &error) {
+        PyErr_Clear();
+        return ParticlePublicationResult(infernux::particle::GpuParticlePublicationStatus::Failed, error.what());
+    }
 }
 #endif
 
@@ -476,10 +500,23 @@ PyObject *UpdateGpuParticleParameters(PyObject *, PyObject *arguments)
     PyObject *updates = nullptr;
     if (!PyArg_ParseTuple(arguments, "KO:_update_gpu_particle_parameters", &graphId, &updates))
         return nullptr;
-    const std::string error = g_particleRuntime
-                                  ? g_particleRuntime->UpdateParameters(static_cast<uint64_t>(graphId), updates)
-                                  : "WebGPU particle runtime is not initialized";
-    return PyUnicode_FromString(error.c_str());
+    if (!g_particleRuntime)
+        return PyUnicode_FromString("WebGPU particle runtime is not initialized");
+#if defined(INFERNUX_WEB_ENGINE_RUNTIME)
+    try {
+        const auto decoded = infernux::infernux_binding::DecodeGpuParticleParameterUpdates(
+            pybind11::reinterpret_borrow<pybind11::sequence>(updates));
+        std::string error;
+        if (!g_particleRuntime->UpdateGraphParameters(static_cast<uint64_t>(graphId), decoded, &error))
+            return PyUnicode_FromString(error.empty() ? "WebGPU particle parameter update failed" : error.c_str());
+        return PyUnicode_FromString("");
+    } catch (const std::exception &error) {
+        PyErr_Clear();
+        return PyUnicode_FromString(error.what());
+    }
+#else
+    return PyUnicode_FromString("the Web engine runtime is not linked");
+#endif
 }
 
 PyObject *BeginGpuParticleBatch(PyObject *, PyObject *arguments)
@@ -488,7 +525,20 @@ PyObject *BeginGpuParticleBatch(PyObject *, PyObject *arguments)
     PyObject *items = nullptr;
     if (!PyArg_ParseTuple(arguments, "KO:_begin_gpu_particle_batch", &graphId, &items))
         return nullptr;
-    return PyBool_FromLong(g_particleRuntime && g_particleRuntime->BeginBatch(static_cast<uint64_t>(graphId), items));
+    if (!g_particleRuntime)
+        Py_RETURN_FALSE;
+#if defined(INFERNUX_WEB_ENGINE_RUNTIME)
+    try {
+        const auto decoded = infernux::infernux_binding::DecodeGpuParticleBatchFrameItems(
+            pybind11::reinterpret_borrow<pybind11::sequence>(items), g_particleRuntime->CurrentScheduleFrameIndex());
+        return PyBool_FromLong(g_particleRuntime->BeginFrameBatch(static_cast<uint64_t>(graphId), decoded));
+    } catch (const std::exception &) {
+        PyErr_Clear();
+        Py_RETURN_FALSE;
+    }
+#else
+    Py_RETURN_FALSE;
+#endif
 }
 
 PyObject *SetGpuParticleEmitterPlaying(PyObject *, PyObject *arguments)
@@ -498,7 +548,7 @@ PyObject *SetGpuParticleEmitterPlaying(PyObject *, PyObject *arguments)
     if (!PyArg_ParseTuple(arguments, "Kp:_set_gpu_particle_emitter_playing", &emitterId, &playing))
         return nullptr;
     return PyBool_FromLong(g_particleRuntime &&
-                           g_particleRuntime->SetPlaying(static_cast<uint64_t>(emitterId), playing != 0));
+                           g_particleRuntime->SetEmitterPlaying(static_cast<uint64_t>(emitterId), playing != 0));
 }
 
 PyObject *ResetGpuParticleEmitter(PyObject *, PyObject *arguments)
@@ -515,7 +565,7 @@ PyObject *GpuParticleArtifactRevision(PyObject *, PyObject *arguments)
     if (!PyArg_ParseTuple(arguments, "K:_gpu_particle_artifact_revision", &emitterId))
         return nullptr;
     return PyLong_FromUnsignedLongLong(
-        g_particleRuntime ? g_particleRuntime->ArtifactRevision(static_cast<uint64_t>(emitterId)) : 0);
+        g_particleRuntime ? g_particleRuntime->ActiveArtifactRevision(static_cast<uint64_t>(emitterId)) : 0);
 }
 
 PyObject *GpuParticleStateWasPreserved(PyObject *, PyObject *arguments)
@@ -523,7 +573,8 @@ PyObject *GpuParticleStateWasPreserved(PyObject *, PyObject *arguments)
     unsigned long long emitterId = 0;
     if (!PyArg_ParseTuple(arguments, "K:_gpu_particle_state_was_preserved", &emitterId))
         return nullptr;
-    return PyBool_FromLong(g_particleRuntime && g_particleRuntime->StateWasPreserved(static_cast<uint64_t>(emitterId)));
+    return PyBool_FromLong(g_particleRuntime &&
+                           g_particleRuntime->ActiveStateWasPreserved(static_cast<uint64_t>(emitterId)));
 }
 
 PyObject *BeginTextInput(PyObject *, PyObject *arguments)
@@ -579,8 +630,8 @@ PyObject *ScreenUICaptureCompleted(PyObject *, PyObject *arguments)
     if (!PyArg_ParseTuple(arguments, "OO:screen_ui_capture_completed", &value, &retained))
         return nullptr;
     try {
-        using Commands = infernux::web::WebScreenUIRenderer::Commands;
-        constexpr const char *commandType = "infernux.WebUICommands";
+        using Commands = infernux::RhiScreenUIRenderer::Commands;
+        constexpr const char *commandType = "infernux.RhiUICommands";
         auto &context = pybind11::cast<infernux::ScriptableRenderContext &>(pybind11::handle(value));
         Commands commands;
         if (retained != Py_None) {
@@ -599,7 +650,7 @@ PyObject *ScreenUICaptureCompleted(PyObject *, PyObject *arguments)
             return Py_NewRef(retained);
         auto owned = std::make_unique<Commands>(std::move(commands));
         auto *result = PyCapsule_New(owned.get(), commandType, [](PyObject *capsule) {
-            delete static_cast<Commands *>(PyCapsule_GetPointer(capsule, "infernux.WebUICommands"));
+            delete static_cast<Commands *>(PyCapsule_GetPointer(capsule, "infernux.RhiUICommands"));
         });
         if (result)
             owned.release();
@@ -1075,7 +1126,7 @@ PyMethodDef kMethods[] = {
     {"screen_ui_texture_revision", ScreenUITextureRevision, METH_NOARGS, nullptr},
     {"screen_ui_set_material_binding", ScreenUISetMaterialBinding, METH_VARARGS, nullptr},
     {"screen_ui_begin_world_element", ScreenUIBeginWorldElement, METH_VARARGS, nullptr},
-    {"screen_ui_end_world_element", ScreenUIEndWorldElement, METH_NOARGS, nullptr},
+    {"screen_ui_end_world_element", ScreenUIEndWorldElement, METH_VARARGS, nullptr},
     {"screen_ui_push_clip_rect", ScreenUIPushClipRect, METH_VARARGS, nullptr},
     {"screen_ui_pop_clip_rect", ScreenUIPopClipRect, METH_VARARGS, nullptr},
     {"screen_ui_add_filled_rect", ScreenUIAddFilledRect, METH_VARARGS, nullptr},
@@ -1107,7 +1158,7 @@ PyMODINIT_FUNC PyInit__InfernuxWebHost()
     return PyModule_Create(&kModule);
 }
 
-void InfernuxWebSetParticleRuntime(infernux::web::WebParticleRuntime *runtime) noexcept
+void InfernuxWebSetParticleRuntime(infernux::particle::RhiParticleSystemManager *runtime) noexcept
 {
     g_particleRuntime = runtime;
 }
@@ -1117,12 +1168,12 @@ void InfernuxWebPublishCaptureFrame(bool gameRendered, uint64_t frame, uint64_t 
     PublishCanvasCaptures(gameRendered, static_cast<double>(frame), static_cast<double>(device));
 }
 
-void InfernuxWebSetScreenUIRenderer(infernux::web::WebScreenUIRenderer *renderer) noexcept
+void InfernuxWebSetScreenUIRenderer(infernux::RhiScreenUIRenderer *renderer) noexcept
 {
     g_screenUIRenderer = renderer;
 }
 
-void InfernuxWebSetSceneRenderer(infernux::web::WebSceneRenderer *renderer) noexcept
+void InfernuxWebSetSceneRenderer(infernux::RhiSceneRenderer *renderer) noexcept
 {
     g_sceneRenderer = renderer;
 }
