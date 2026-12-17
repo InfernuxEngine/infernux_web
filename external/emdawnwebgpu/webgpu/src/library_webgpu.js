@@ -897,7 +897,10 @@ var LibraryWebGPU = {
     }
 
     {{{ runtimeKeepalivePush() }}} // requestDevice
-    WebGPU.Internals.futureInsert(futureId, adapter.requestDevice(desc).then((device) => {
+    var request = Module['infernuxRequestDevice']
+      ? Module['infernuxRequestDevice'](adapter, desc)
+      : adapter.requestDevice(desc);
+    WebGPU.Internals.futureInsert(futureId, request.then((device) => {
       {{{ runtimeKeepalivePop() }}} // requestDevice fulfilled
       callUserCallback(() => {
         WebGPU.Internals.jsObjectInsert(queuePtr, device.queue);
@@ -1583,7 +1586,8 @@ var LibraryWebGPU = {
 
     var device = WebGPU.getJsObject(devicePtr);
     var ptr = _emwgpuCreateBindGroupLayout({{{ gpu.NULLPTR }}});
-    WebGPU.Internals.jsObjectInsert(ptr, device.createBindGroupLayout(desc));
+    var prepared = Module['infernuxStartupGraphics']?.(device, 'createBindGroupLayout', desc);
+    WebGPU.Internals.jsObjectInsert(ptr, prepared ?? device.createBindGroupLayout(desc));
     return ptr;
   },
 
@@ -1694,7 +1698,8 @@ var LibraryWebGPU = {
 
     var device = WebGPU.getJsObject(devicePtr);
     var ptr = _emwgpuCreatePipelineLayout({{{ gpu.NULLPTR }}});
-    WebGPU.Internals.jsObjectInsert(ptr, device.createPipelineLayout(desc));
+    var prepared = Module['infernuxStartupGraphics']?.(device, 'createPipelineLayout', desc);
+    WebGPU.Internals.jsObjectInsert(ptr, prepared ?? device.createPipelineLayout(desc));
     return ptr;
   },
 
@@ -1765,7 +1770,9 @@ var LibraryWebGPU = {
     var desc = WebGPU.makeRenderPipelineDesc(descriptor);
     var device = WebGPU.getJsObject(devicePtr);
     {{{ runtimeKeepalivePush() }}} // createRenderPipelineAsync
-    WebGPU.Internals.futureInsert(futureId, device.createRenderPipelineAsync(desc).then((pipeline) => {
+    var prepared = Module['infernuxStartupGraphics']?.(device, 'createRenderPipelineAsync', desc);
+    var request = prepared ?? device.createRenderPipelineAsync(desc);
+    WebGPU.Internals.futureInsert(futureId, request.then((pipeline) => {
       {{{ runtimeKeepalivePop() }}} // createRenderPipelineAsync fulfilled
       callUserCallback(() => {
         WebGPU.Internals.jsObjectInsert(pipelinePtr, pipeline);
@@ -1845,7 +1852,8 @@ var LibraryWebGPU = {
     }
 
     var device = WebGPU.getJsObject(devicePtr);
-    WebGPU.Internals.jsObjectInsert(shaderModulePtr, device.createShaderModule(desc));
+    var prepared = Module['infernuxStartupGraphics']?.(device, 'createShaderModule', desc);
+    WebGPU.Internals.jsObjectInsert(shaderModulePtr, prepared ?? device.createShaderModule(desc));
   },
 
   wgpuDeviceCreateTexture__deps: ['emwgpuCreateTexture'],
@@ -2074,7 +2082,10 @@ var LibraryWebGPU = {
     }
 
     {{{ runtimeKeepalivePush() }}} // requestAdapter
-    WebGPU.Internals.futureInsert(futureId, navigator.gpu.requestAdapter(opts).then((adapter) => {
+    var request = Module['infernuxRequestAdapter']
+      ? Module['infernuxRequestAdapter'](opts)
+      : navigator.gpu.requestAdapter(opts);
+    WebGPU.Internals.futureInsert(futureId, request.then((adapter) => {
       {{{ runtimeKeepalivePop() }}} // requestAdapter fulfilled
       callUserCallback(() => {
         if (adapter) {

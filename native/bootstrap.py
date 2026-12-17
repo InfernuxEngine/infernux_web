@@ -38,10 +38,13 @@ _screen_ui_event_processor: Any = None
 _mouse_event_dispatcher: Any = None
 _input_scene_token: tuple[int, int] | None = None
 _web_splash: Any = None
+_web_activation_requested = False
 _runtime_api_installed = False
 _player_root = "/infernux/player"
 _player_python = f"{_player_root}/python/site-packages"
 _runtime_data_root = ""
+_runtime_package_root = ""
+_runtime_content_manifest: dict[str, Any] | None = None
 _RUNTIME_ASSET_CATALOG_SCHEMA = "infernux.runtime_asset_catalog"
 _RUNTIME_ASSET_CATALOG_FIELDS = frozenset(
     {"$schema", "player_host", "packages", "artifacts"}
@@ -59,7 +62,7 @@ if os.path.isdir(_player_root):
 
 
 def _validate_runtime_asset_catalog(catalog: Any) -> list[dict[str, Any]]:
-    """Reject catalog drift before extracting any package into MEMFS."""
+    """Reject catalog drift before publishing any package in the VFS."""
 
     if (
         not isinstance(catalog, dict)
@@ -78,7 +81,9 @@ def _validate_runtime_asset_catalog(catalog: Any) -> list[dict[str, Any]]:
 
 
 def _prepare_cooked_player_content() -> str:
-    """Validate and extract packaged content into the browser filesystem."""
+    """Validate and mount packaged content without duplicating assets in MEMFS."""
+
+    global _runtime_package_root, _runtime_content_manifest
 
     if not os.path.isdir(_player_root):
         return ""
@@ -94,7 +99,11 @@ def _prepare_cooked_player_content() -> str:
             f"found {len(data_roots)}"
         )
     data_root = data_roots[0]
-    from _InfernuxWebHost import extract_package, read_entry
+    from _InfernuxWebHost import read_entry
+    import _Infernux as native_module
+
+    project_root = os.path.join(data_root, "Content")
+    registry = native_module._vfs_global_registry()
 
     catalog = json.loads(
         bytes(read_entry(
@@ -104,8 +113,9 @@ def _prepare_cooked_player_content() -> str:
     )
 
     packages = _validate_runtime_asset_catalog(catalog)
-    extracted_packages: set[str] = set()
-    extracted_entries = 0
+    mounted_packages: set[str] = set()
+    mounted_entries = 0
+    content_manifest = None
     for package_record in packages:
         if not isinstance(package_record, dict):
             raise RuntimeError("Web Player runtime catalog package is invalid")
@@ -114,15 +124,29 @@ def _prepare_cooked_player_content() -> str:
         if not relative or normalized.startswith("../") or os.path.isabs(relative):
             raise RuntimeError("Web Player runtime package path is invalid")
         package = os.path.join(_player_root, *normalized.split("/"))
-        summary = extract_package(package, data_root)
+        summary = native_module._inxpack_read_manifest(package)
         if (
             not isinstance(summary, dict)
             or int(summary.get("archive_bytes", -1))
             != int(package_record.get("archive_bytes", -2))
         ):
             raise RuntimeError(f"Web Player package identity mismatch: {relative}")
-        extracted_packages.add(normalized.casefold())
-        extracted_entries += int(summary.get("entries", 0))
+        is_content = os.path.basename(normalized) == "Content.inxpkg"
+        registry.mount_inxpack(
+            project_root, package, 100, False,
+            "player-content" if is_content else "web-package:" + normalized,
+        )
+        if is_content:
+            if content_manifest is not None:
+                raise RuntimeError("Web Player declares more than one Content package")
+            content_manifest = dict(summary)
+            os.environ["_INFERNUX_PLAYER_CONTENT_ARCHIVE_SHA256"] = str(summary["archive_sha256"])
+            os.environ["_INFERNUX_PLAYER_CONTENT_ARCHIVE_BYTES"] = str(summary["archive_bytes"])
+        mounted_packages.add(normalized.casefold())
+        mounted_entries += int(summary.get("file_count", 0))
+
+    if content_manifest is None:
+        raise RuntimeError("Web Player runtime catalog does not declare Content.inxpkg")
 
     scripts = 0
     scenes = 0
@@ -132,7 +156,7 @@ def _prepare_cooked_player_content() -> str:
             continue
         package = os.path.join(_player_root, artifact["package"])
         package_key = os.path.normpath(str(artifact["package"])).replace("\\", "/").casefold()
-        if package_key not in extracted_packages:
+        if package_key not in mounted_packages:
             raise RuntimeError(
                 f"Web Player artifact references an undeclared package: {artifact['package']}"
             )
@@ -157,26 +181,41 @@ def _prepare_cooked_player_content() -> str:
     print(
         "INFERNUX_WEB_CONTENT_INDEX_READY "
         f"artifacts={len(catalog.get('artifacts', ()))} scripts={scripts} scenes={scenes} "
-        f"extracted={extracted_entries}"
+        f"mounted={mounted_entries} extracted=0"
     )
-    return data_root
+    _runtime_package_root = data_root
+    _runtime_content_manifest = content_manifest
+    os.environ["_INFERNUX_PLAYER_VFS_PROJECT_ROOT"] = project_root
+    return project_root
 
 
 _runtime_data_root = _prepare_cooked_player_content()
+
+
+def _stage_web_project_modules() -> None:
+    """Import the shared module staging helper after the Web API is installed."""
+    if _runtime_content_manifest is None:
+        raise RuntimeError("Web Player content mount is unavailable")
+    from pathlib import Path
+    from infernux.engine.platform_player_bootstrap import _stage_project_modules
+
+    _stage_project_modules(Path(_runtime_data_root), _runtime_content_manifest)
 
 
 def infernux_web_configure_physics() -> bool:
     """Apply project physics settings before the native world is created."""
 
     if not _runtime_data_root:
-        raise RuntimeError("Web Player has no extracted runtime data root")
+        raise RuntimeError("Web Player has no mounted runtime data root")
     import _Infernux as native_module
 
     _install_platform_runtime_api(native_module)
+    _stage_web_project_modules()
     from infernux.physics import settings as physics_settings
+    from infernux.engine.platform_player_bootstrap import project_file_exists
 
     physics_path = physics_settings.settings_path(_runtime_data_root)
-    authored = os.path.isfile(physics_path)
+    authored = project_file_exists(physics_path)
     configuration = physics_settings.load(_runtime_data_root)
     if not authored:
         # Desktop defaults reserve for very large simulations. A project that
@@ -211,8 +250,9 @@ def infernux_web_configure_physics() -> bool:
 
 
 def _read_json(path: str) -> dict[str, Any]:
-    with open(path, encoding="utf-8") as stream:
-        document = json.load(stream)
+    from infernux.engine.platform_player_bootstrap import read_project_json
+
+    document = read_project_json(path)
     if not isinstance(document, dict):
         raise RuntimeError(f"Web Player document must be an object: {path}")
     return document
@@ -418,9 +458,9 @@ def _prepare_player_asset_contract() -> None:
     if _player_runtime_catalog is not None:
         return
     if not _runtime_data_root:
-        raise RuntimeError("Web Player has no extracted runtime data root")
+        raise RuntimeError("Web Player has no mounted runtime data root")
     os.environ["_INFERNUX_PLAYER_MODE"] = "1"
-    os.environ["_INFERNUX_PLAYER_DATA_ROOT"] = _runtime_data_root
+    os.environ["_INFERNUX_PLAYER_DATA_ROOT"] = _runtime_package_root
     _persistent_root = "/infernux-player-data"
     os.makedirs(_persistent_root, exist_ok=True)
     os.environ["_INFERNUX_PLAYER_PERSISTENT_DATA_ROOT"] = _persistent_root
@@ -437,6 +477,7 @@ def _prepare_player_asset_contract() -> None:
     import _Infernux as native_module
 
     _install_platform_runtime_api(native_module)
+    _stage_web_project_modules()
     from _InfernuxWebHost import initialize_runtime_assets
     from infernux.engine.player_service_graph import (
         PlayerRuntimeAssetCatalog,
@@ -448,19 +489,19 @@ def _prepare_player_asset_contract() -> None:
 
     set_project_root(_runtime_data_root)
     manifest_document = _read_json(
-        os.path.join(_runtime_data_root, "Player.inxmanifest")
+        os.path.join(_runtime_package_root, "Player.inxmanifest")
     )
     from _InfernuxWebHost import read_entry
 
     catalog_document = json.loads(
         bytes(read_entry(
-            os.path.join(_runtime_data_root, "AssetCatalog.inxcat"),
+            os.path.join(_runtime_package_root, "AssetCatalog.inxcat"),
             "RuntimeAssetCatalog.json",
         )).decode("utf-8")
     )
     build_manifest_document = json.loads(
         bytes(read_entry(
-            os.path.join(_runtime_data_root, "AssetCatalog.inxcat"),
+            os.path.join(_runtime_package_root, "AssetCatalog.inxcat"),
             "BuildManifest.json",
         )).decode("utf-8")
     )
@@ -572,21 +613,13 @@ def _prepare_player_runtime() -> None:
     # boundary.  The cooked path retained above is only for host-owned JSON
     # inspection (for example the RenderStack bootstrap); PlayerSceneService
     # resolves this GUID exactly once through RuntimeAssetCatalog.
-    if not session.load_scene(scene_guid):
+    if not session.queue_initial_scene(scene_guid):
         raise RuntimeError(
             "Web Player could not load its initial scene: "
             f"{session.last_scene_error or scene_guid}"
         )
-    active_scene = scene_manager.get_active_scene()
-    if active_scene is None:
-        raise RuntimeError("Web Player scene transaction published no active scene")
     _player_session = session
     _player_scene_manager = scene_manager
-    print(
-        "INFERNUX_WEB_SCENE_READY "
-        f"assets={_player_asset_count} types={_player_type_count} "
-        f"objects={len(active_scene.get_all_objects())} scene={scene_guid}"
-    )
 
 
 class _WebSplashPlayer:
@@ -600,6 +633,7 @@ class _WebSplashPlayer:
         self._items = [self._validate_item(item) for item in items]
         self._index = 0
         self._elapsed = 0.0
+        self._holding_image = False
         self._texture_id = 0
         self._width = 0
         self._height = 0
@@ -632,7 +666,9 @@ class _WebSplashPlayer:
         if not relative or normalized.startswith("../") or os.path.isabs(relative):
             raise RuntimeError("Web Player splash path is invalid")
         path = os.path.abspath(os.path.join(self._data_root, *normalized.split("/")))
-        if os.path.commonpath((self._data_root, path)) != self._data_root or not os.path.isfile(path):
+        from infernux.engine.platform_player_bootstrap import project_file_exists
+
+        if os.path.commonpath((self._data_root, path)) != self._data_root or not project_file_exists(path):
             raise RuntimeError(f"Web Player splash asset is missing: {relative}")
         duration = float(source["duration"])
         fade_in = float(source["fade_in"])
@@ -665,8 +701,9 @@ class _WebSplashPlayer:
 
     def _load_item(self) -> None:
         item = self._items[self._index]
-        with open(item["path"], "rb") as stream:
-            payload = stream.read()
+        from infernux.engine.platform_player_bootstrap import read_project_bytes
+
+        payload = read_project_bytes(item["path"])
         if item["type"] == "image":
             self._upload_image(payload)
         else:
@@ -737,13 +774,20 @@ class _WebSplashPlayer:
         self._video_frame = -1
         self._loaded = False
 
-    def update(self, delta_time: float, view_width: int, view_height: int) -> bool:
+    @property
+    def allows_activation(self) -> bool:
+        return self.is_finished or self._holding_image
+
+    def update(self, delta_time: float, view_width: int, view_height: int, game_ready: bool) -> bool:
         if self.is_finished:
             return False
         if not self._loaded:
             self._load_item()
         item = self._items[self._index]
         duration = self._duration(item)
+        last_image = item["type"] == "image" and self._index + 1 == len(self._items)
+        if last_image and game_ready:
+            return False
         if item["type"] == "video":
             frame_index = min(
                 int(self._elapsed * self._video_fps), len(self._video_frames) - 1
@@ -753,7 +797,8 @@ class _WebSplashPlayer:
                 self._video_frame = frame_index
 
         alpha = self._alpha(
-            self._elapsed, duration, float(item["fade_in"]), float(item["fade_out"])
+            min(self._elapsed, duration), duration, float(item["fade_in"]),
+            0.0 if last_image else float(item["fade_out"]),
         )
         x, y, width, height = self._layout_rect(
             item["layout"], view_width, view_height, self._width, self._height
@@ -784,6 +829,9 @@ class _WebSplashPlayer:
         )
         self._elapsed += max(0.0, float(delta_time))
         if self._elapsed >= duration:
+            if last_image:
+                self._holding_image = True
+                return True
             self._release_item()
             self._index += 1
             self._elapsed = 0.0
@@ -797,6 +845,12 @@ class _WebSplashPlayer:
 
 
 def _activate_web_player_session() -> None:
+    scene = _player_scene_manager.get_active_scene()
+    print(
+        "INFERNUX_WEB_SCENE_READY "
+        f"assets={_player_asset_count} types={_player_type_count} "
+        f"objects={len(scene.get_all_objects())} scene={_player_initial_scene_name}"
+    )
     if not _player_session.activate():
         raise RuntimeError("Web Player runtime session could not be activated")
 
@@ -824,6 +878,12 @@ def infernux_web_ready(details: dict[str, Any]) -> None:
     )
     if _player_session is None:
         _prepare_player_runtime()
+    gpu_physics = _player_build_manifest.get("gpu_physics", {})
+    if gpu_physics.get("required"):
+        from infernux.lib import Physics
+
+        archive = os.path.join(_runtime_data_root, "Library", "ShaderPrograms", "InxPhyGpu.bin")
+        Physics._prepare_startup_gpu_programs(archive)
     _screen_width = max(1, int(details.get("width", 1)))
     _screen_height = max(1, int(details.get("height", 1)))
     _screen_ui_renderer = _WebScreenUIRenderer()
@@ -837,9 +897,7 @@ def infernux_web_ready(details: dict[str, Any]) -> None:
     _screen_ui_event_processor = UIEventProcessor()
     _mouse_event_dispatcher = MouseEventDispatcher()
     _web_splash = _create_web_splash()
-    if _web_splash is None:
-        _activate_web_player_session()
-    else:
+    if _web_splash is not None:
         print(f"INFERNUX_WEB_SPLASH_READY items={len(_web_splash._items)}")
     print("INFERNUX_WEB_AUDIO_USER_ACTIVATION_PENDING")
     return None
@@ -1086,7 +1144,7 @@ class _WebRuntimeUISubmission:
     def submit(self, *, world_id, target_size, camera_size, world_only=False, include_world=True,
                capture_key=None, completed_view=None, **_capture):
         from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission, _collect_world_ui_elements
-        from infernux.engine.ui.runtime_canvas_snapshot import collect_sorted_runtime_canvas_snapshot
+        from infernux.ui.ui_canvas_utils import collect_sorted_runtime_canvases
         from infernux.ui.enums import RenderMode
         from infernux.ui.ui_canvas_utils import runtime_ui_scenes
         from infernux.ui.ui_render_dispatch import _can_retain_runtime_commands, _runtime_ui_signature
@@ -1095,7 +1153,7 @@ class _WebRuntimeUISubmission:
             raise RuntimeError("UI capture is outside its owning World execution scope")
         scenes = runtime_ui_scenes(_player_scene_manager)
         worlds = _collect_world_ui_elements(*scenes) if include_world else ()
-        canvases = () if world_only else collect_sorted_runtime_canvas_snapshot(*scenes)
+        canvases = () if world_only else collect_sorted_runtime_canvases(*scenes)
         renderer = _screen_ui_renderer
         texture_cache = _screen_ui_texture_cache
         texture_cache.begin_capture()
@@ -1274,10 +1332,10 @@ def _complete_pending_audio_activation() -> None:
     print("INFERNUX_WEB_AUDIO_USER_ACTIVATED_DEFERRED")
 
 
-def infernux_web_tick(delta_time: float) -> bool | None:
+def infernux_web_tick(delta_time: float, game_ready: bool) -> bool | None:
     """Service the Python Player on the engine clock."""
 
-    global _frame_count, _web_splash
+    global _frame_count, _web_splash, _web_activation_requested
     if _player_session is None:
         return False
     if _player_host._runtime_is_closing():
@@ -1292,16 +1350,19 @@ def infernux_web_tick(delta_time: float) -> bool | None:
             _web_splash = None
         print(f"INFERNUX_WEB_PLAYER_STOPPED exit_code={exit_code}")
         return None
-    if _web_splash is not None:
-        if _web_splash.update(max(0.0, min(float(delta_time), 0.25)), _screen_width, _screen_height):
-            return True
+    _player_host.prepare_frame(float(delta_time))
+    if _web_splash is not None and not _web_splash.update(
+        max(0.0, min(float(delta_time), 0.25)), _screen_width, _screen_height, game_ready
+    ):
         _web_splash.close()
         _web_splash = None
         print("INFERNUX_WEB_SPLASH_COMPLETE")
+    if (not _web_activation_requested and _player_session.startup_ready
+            and (_web_splash is None or _web_splash.allows_activation)):
         _activate_web_player_session()
-    _player_host.prepare_frame(float(delta_time))
+        _web_activation_requested = True
     if not _player_session.is_playing:
-        return True
+        return _web_splash is not None
     _complete_pending_audio_activation()
     # UI listeners may replace scenes. Dispatch after hit-test traversal and
     # before collecting the next render submission, matching desktop ownership.
@@ -1312,7 +1373,7 @@ def infernux_web_tick(delta_time: float) -> bool | None:
     if _frame_count == 1:
         print("INFERNUX_WEB_STARTUP_WARMUP_READY")
         print("INFERNUX_WEB_RUNTIME_ACTIVE")
-    return False
+    return _web_splash is not None
 
 
 print("INFERNUX_WEB_PYTHON_READY version=3.13 runtime_stage=scene-prepared")

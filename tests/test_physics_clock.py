@@ -49,14 +49,18 @@ def test_physics_configuration_preserves_simulation_clock(monkeypatch, tmp_path,
     published = []
     host = types.ModuleType("_InfernuxWebHost")
     host.configure_physics = lambda document: published.append(json.loads(document))
+    asset_files = types.ModuleType("infernux.engine.platform_player_bootstrap")
+    asset_files.project_file_exists = os.path.isfile
     for name, module in {
         "infernux": package, "infernux.physics": physics, "infernux.timing": timing,
         "_Infernux": types.ModuleType("_Infernux"), "_InfernuxWebHost": host,
+        "infernux.engine.platform_player_bootstrap": asset_files,
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
     configure = _function("infernux_web_configure_physics", {
         "os": os, "json": json, "_runtime_data_root": str(tmp_path),
         "_install_platform_runtime_api": lambda module: None,
+        "_stage_web_project_modules": lambda: None,
     })
 
     assert configure() is True

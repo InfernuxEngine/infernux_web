@@ -47,22 +47,16 @@ def _python_runtime_manifest():
 class ReleaseTests(unittest.TestCase):
     def test_native_build_reuses_its_pinned_webgpu_port(self):
         source = Path(__file__).resolve().parents[1]
-        build = run_path(str(source / "native/build.py"))
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            request = patch.dict(build["_prepare_webgpu_port"].__globals__, {
-                "urlopen": lambda url, timeout: BytesIO(url.encode("utf-8")),
-            })
-            with request:
-                port = build["_prepare_webgpu_port"](directory)
-            self.assertEqual(port.name, f"emdawnwebgpu-{build['WEBGPU_RELEASE']}.remoteport.py")
-            self.assertEqual(
-                port.read_text(encoding="utf-8"),
-                f"https://github.com/google/dawn/releases/download/{build['WEBGPU_RELEASE']}/{port.name}",
-            )
-            with patch.dict(build["_prepare_webgpu_port"].__globals__, {"urlopen": None}):
-                self.assertEqual(build["_prepare_webgpu_port"](directory), port)
-            self.assertEqual(tuple(port.parent.iterdir()), (port,))
+        cmake = (source / "native/CMakeLists.txt").read_text(encoding="utf-8")
+        build_source = (source / "native/build.py").read_text(encoding="utf-8")
+        port = source / "external/emdawnwebgpu/emdawnwebgpu.port.py"
+
+        self.assertTrue(port.is_file())
+        self.assertTrue((source / "external/emdawnwebgpu/webgpu/src/LICENSE").is_file())
+        self.assertTrue((source / "external/emdawnwebgpu/webgpu_cpp/LICENSE").is_file())
+        self.assertIn('set(_webgpu_port "--use-port=${_emdawnwebgpu}/emdawnwebgpu.port.py")', cmake)
+        self.assertNotIn("urlopen", build_source)
+        self.assertNotIn("remoteport.py", cmake)
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

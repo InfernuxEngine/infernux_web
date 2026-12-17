@@ -11,7 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_web_catalog_schema_is_rejected_before_package_extraction() -> None:
+def test_web_catalog_schema_is_rejected_before_package_mount() -> None:
     source = (ROOT / "native/bootstrap.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     names = {
@@ -65,7 +65,7 @@ def test_web_bootstrap_binds_guid_asset_api_to_player_memfs() -> None:
     source = (ROOT / "native/bootstrap.py").read_text(encoding="utf-8")
     bodies = {node.name: ast.get_source_segment(source, node)
               for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)}
-    extraction = bodies["_prepare_cooked_player_content"]
+    mounting = bodies["_prepare_cooked_player_content"]
     public_api = bodies["_install_platform_runtime_api"]
     asset_contract = bodies["_prepare_player_asset_contract"]
     runtime = bodies["_prepare_player_runtime"]
@@ -79,9 +79,10 @@ def test_web_bootstrap_binds_guid_asset_api_to_player_memfs() -> None:
     assert '_loose_root = os.path.join(_persistent_root, "loose")' in asset_contract
     assert 'os.environ["_INFERNUX_PLAYER_INSTALL_ROOT"] = _loose_root' in asset_contract
     assert 'os.environ["_INFERNUX_PLAYER_INSTALL_ROOT"] = _player_root' not in asset_contract
-    assert extraction.index("_validate_runtime_asset_catalog(catalog)") < extraction.index(
-        "extract_package(package, data_root)"
+    assert mounting.index("_validate_runtime_asset_catalog(catalog)") < mounting.index(
+        "registry.mount_inxpack("
     )
+    assert "extract_package" not in mounting
     assert 'scene_guids = build_manifest_document.get("scene_guids")' in asset_contract
     assert 'records_document.get("$schema") != "infernux.runtime_asset_records"' in asset_contract
     assert 'set(records_document) != {"$schema", "entries"}' in asset_contract

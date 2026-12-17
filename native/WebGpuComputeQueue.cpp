@@ -43,8 +43,9 @@ class RecordingContext final : public rhi::ComputeRecordingContext
 {
   public:
     RecordingContext(WebGpuRhiDevice &device, rhi::SubmissionSerial submitted)
-        : m_device(device), m_submitted(submitted), m_encoder(device.NativeDevice().CreateCommandEncoder())
+        : m_device(device), m_submitted(submitted)
     {
+        (void)m_device.MakeCommandEncoder(m_recording);
     }
     ~RecordingContext() override
     {
@@ -74,7 +75,7 @@ class RecordingContext final : public rhi::ComputeRecordingContext
     {
         EndCompute();
         if (!m_transfer.encoder)
-            m_transferEncoder = m_device.MakeTransferCommandEncoder(m_transfer, m_encoder);
+            m_transferEncoder = m_device.MakeTransferCommandEncoder(m_transfer, m_recording.NativeEncoder());
         return m_transferEncoder;
     }
     void Require(rhi::SubmissionTicket producer) override
@@ -96,7 +97,7 @@ class RecordingContext final : public rhi::ComputeRecordingContext
     wgpu::CommandBuffer Finish()
     {
         EndCompute();
-        return m_encoder.Finish();
+        return m_recording.Finish();
     }
     uint64_t UploadStagingBytes() const noexcept
     {
@@ -115,7 +116,8 @@ class RecordingContext final : public rhi::ComputeRecordingContext
     const rhi::ComputeCommandEncoder &Encoder()
     {
         if (!m_compute.pass)
-            m_computeEncoder = m_device.MakeComputeCommandEncoder(m_compute, m_encoder.BeginComputePass());
+            m_computeEncoder = m_device.MakeComputeCommandEncoder(
+                m_compute, m_recording, m_recording.NativeEncoder().BeginComputePass());
         return m_computeEncoder;
     }
     void EndCompute()
@@ -127,7 +129,7 @@ class RecordingContext final : public rhi::ComputeRecordingContext
     }
     WebGpuRhiDevice &m_device;
     rhi::SubmissionSerial m_submitted;
-    wgpu::CommandEncoder m_encoder;
+    WebGpuCommandEncoderContext m_recording;
     WebGpuComputeCommandContext m_compute;
     rhi::ComputeCommandEncoder m_computeEncoder;
     WebGpuTransferCommandContext m_transfer;
@@ -192,7 +194,10 @@ WebGpuComputeQueue::~WebGpuComputeQueue()
     for (const auto &pending : m_pending)
         while (!pending->Ready() && !m_deviceLost)
             WaitForQueueEvent(1.0);
-    FailPending();
+    if (m_deviceLost)
+        FailPending();
+    else
+        CollectCompleted();
 }
 
 void WebGpuComputeQueue::NotifyDeviceLost() noexcept
@@ -332,11 +337,20 @@ void WebGpuComputeQueue::Collect()
         FailPending();
         throw std::runtime_error("WebGPU device lost");
     }
+    CollectCompleted();
+    if (!m_failure.empty())
+        throw std::runtime_error(m_failure);
+}
+
+void WebGpuComputeQueue::CollectCompleted()
+{
     while (!m_pending.empty() && m_pending.front()->Ready()) {
         const auto &completion = m_pending.front();
         const bool success = completion->error.empty() && completion->status == wgpu::QueueWorkDoneStatus::Success;
         if (completion->graphicsReceipt)
             completion->graphicsReceipt->Resolve(success);
+        if (completion->resources.receipt)
+            completion->resources.receipt->Resolve(success);
         if (!success) {
             const auto *message = completion->error.empty() ? "WebGPU submission failed" : completion->error.c_str();
             if (completion->graphicsReceipt)
@@ -347,13 +361,9 @@ void WebGpuComputeQueue::Collect()
         if (completion->ticket.queue == rhi::QueueRole::Compute)
             --m_pendingCompute;
         m_completed = completion->ticket.serial;
-        if (success && completion->resources.receipt)
-            completion->resources.receipt->complete = true;
         // Publish the completion before releasing owners with older tickets.
         m_pending.pop_front();
     }
-    if (!m_failure.empty())
-        throw std::runtime_error(m_failure);
 }
 
 void WebGpuComputeQueue::FailPending() noexcept
@@ -361,6 +371,8 @@ void WebGpuComputeQueue::FailPending() noexcept
     for (const auto &completion : m_pending) {
         if (completion->graphicsReceipt)
             completion->graphicsReceipt->Resolve(false);
+        if (completion->resources.receipt)
+            completion->resources.receipt->Resolve(false);
         // Browser callbacks can outlive the queue's retirement of the work.
         completion->resources = {};
     }

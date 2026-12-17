@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cmath>
 #include <core/types/ShaderBuildStatistics.h>
+#include <function/renderer/rhi/RhiTextureBufferCopy.h>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -17,13 +18,13 @@ namespace infernux::web
 namespace
 {
 
-EM_ASYNC_JS(void, WaitForReadback, (uintptr_t token), {
-    const waiters = Module.infernuxReadbackWaiters ??= new Map();
+EM_ASYNC_JS(void, WaitForDeviceCallback, (uintptr_t token), {
+    const waiters = Module.infernuxDeviceWaiters ??= new Map();
     await new Promise(resolve => waiters.set(token, resolve));
 });
 
-EM_JS(void, SignalReadback, (uintptr_t token), {
-    const waiters = Module.infernuxReadbackWaiters;
+EM_JS(void, SignalDeviceCallback, (uintptr_t token), {
+    const waiters = Module.infernuxDeviceWaiters;
     const resolve = waiters?.get(token);
     if (resolve) {
         waiters.delete(token);
@@ -386,6 +387,27 @@ WebGpuRhiDevice::WebGpuRhiDevice(wgpu::Device device, wgpu::Queue queue, uint32_
     portable.maxWorkgroupSize[2] = limits.maxComputeWorkgroupSizeZ;
     portable.maxWorkgroupInvocations = limits.maxComputeInvocationsPerWorkgroup;
     portable.maxStorageBufferBinding = limits.maxStorageBufferBindingSize;
+    portable.maxBufferSize = limits.maxBufferSize;
+    portable.pushConstantBytes = 256;
+    if (m_device.HasFeature(wgpu::FeatureName::ShaderF16)) {
+        portable.shaderFloat16 = true;
+        portable.storageBuffer16BitAccess = true;
+        portable.uniformAndStorageBuffer16BitAccess = true;
+    }
+    if (m_device.HasFeature(wgpu::FeatureName::Subgroups)) {
+        portable.subgroupSize = 32;
+        portable.minSubgroupSize = 4;
+        portable.maxSubgroupSize = 128;
+        portable.subgroupComputeArithmetic = true;
+        portable.subgroupComputeShuffle = true;
+        portable.subgroupComputeBallot = true;
+    }
+    if (m_device.HasFeature(wgpu::FeatureName::TimestampQuery)) {
+        m_capabilities.timestampQueries.supported = true;
+        m_capabilities.timestampQueries.graphicsAndCompute = true;
+        m_capabilities.timestampQueries.validBits = 64;
+        m_capabilities.timestampQueries.nanosecondsPerTick = 1.0f;
+    }
     std::copy_n(portable.maxWorkgroupSize, 3, m_capabilities.limits.maxComputeWorkgroupSize);
     std::fill_n(m_capabilities.limits.maxComputeWorkgroupCount, 3, limits.maxComputeWorkgroupsPerDimension);
     m_capabilities.limits.maxComputeWorkgroupInvocations = portable.maxWorkgroupInvocations;
@@ -540,7 +562,7 @@ rhi::BufferHandle WebGpuRhiDevice::CreateBuffer(const rhi::BufferDesc &desc)
     }
     if (desc.memory == rhi::BufferMemory::Readback && desc.initialDataBytes == 0) {
         for (size_t index = m_readbackPool.size(); index-- > 0;) {
-            if (m_readbackPool[index].byteSize == desc.byteSize && m_readbackPool[index].usage == native.usage) {
+            if (m_readbackPool[index].byteSize == desc.byteSize && m_readbackPool[index].usage == desc.usage) {
                 auto recycled = std::move(m_readbackPool[index]);
                 recycled.recyclableReadback = false;
                 m_readbackPool.erase(m_readbackPool.begin() + static_cast<std::ptrdiff_t>(index));
@@ -555,7 +577,7 @@ rhi::BufferHandle WebGpuRhiDevice::CreateBuffer(const rhi::BufferDesc &desc)
     }
     if (desc.initialDataBytes > 0)
         m_queue.WriteBuffer(buffer, 0, desc.initialData, static_cast<size_t>(desc.initialDataBytes));
-    return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, {std::move(buffer), desc.byteSize, native.usage, false});
+    return Register<rhi::BufferHandle>(m_buffers, m_freeBuffer, {std::move(buffer), desc.byteSize, desc.usage, false});
 }
 
 rhi::TextureHandle WebGpuRhiDevice::CreateTexture(const rhi::TextureDesc &desc)
@@ -784,6 +806,8 @@ wgpu::BindGroupLayout WebGpuRhiDevice::CreateNativeBindingLayout(const rhi::Bind
         push.binding = WebPushConstantBinding;
         push.visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment | wgpu::ShaderStage::Compute;
         push.buffer.type = wgpu::BufferBindingType::Uniform;
+        push.buffer.hasDynamicOffset = true;
+        push.buffer.minBindingSize = 0;
         entries.push_back(push);
     }
     wgpu::BindGroupLayoutDescriptor native;
@@ -810,7 +834,8 @@ rhi::BindingLayoutHandle WebGpuRhiDevice::CreateBindingLayout(const rhi::Binding
     auto layout = CreateNativeBindingLayout(desc, false, dynamicUniformBinding);
     if (!layout)
         return {};
-    return Register<rhi::BindingLayoutHandle>(m_bindingLayouts, m_freeBindingLayout, {std::move(layout), desc});
+    return Register<rhi::BindingLayoutHandle>(m_bindingLayouts, m_freeBindingLayout,
+                                              {std::move(layout), desc, dynamicUniformBinding});
 }
 
 wgpu::BindGroup WebGpuRhiDevice::CreateNativeBindGroup(const rhi::BindGroupDesc *desc, wgpu::BindGroupLayout layout,
@@ -866,7 +891,7 @@ wgpu::BindGroup WebGpuRhiDevice::CreateNativeBindGroup(const rhi::BindGroupDesc 
         push.binding = WebPushConstantBinding;
         push.buffer = pushConstantBuffer;
         push.offset = 0;
-        push.size = wgpu::kWholeSize;
+        push.size = 256;
         entries.push_back(push);
     }
     wgpu::BindGroupDescriptor native;
@@ -890,10 +915,35 @@ rhi::BindGroupHandle WebGpuRhiDevice::CreateBindGroup(const rhi::BindGroupDesc &
     auto group = CreateNativeBindGroup(&desc, layout->layout, {});
     if (!group)
         return {};
-    return Register<rhi::BindGroupHandle>(m_bindGroups, m_freeBindGroup, {std::move(group), desc});
+    return Register<rhi::BindGroupHandle>(m_bindGroups, m_freeBindGroup,
+                                          {std::move(group), desc, m_nextBindGroupUid++});
 }
 
 rhi::GraphicsPipelineHandle WebGpuRhiDevice::CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
+{
+    return CreateGraphicsPipeline(desc, nullptr);
+}
+
+rhi::GraphicsPipelinePreparation WebGpuRhiDevice::PrepareGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc)
+{
+    std::shared_ptr<PendingPipeline<GraphicsPipelinePayload>> pending;
+    (void)CreateGraphicsPipeline(desc, &pending);
+    if (!pending)
+        return {};
+    return {{}, [this, pending] {
+                if (!pending->error.empty())
+                    throw std::runtime_error("WebGPU graphics pipeline preparation failed: " + pending->error);
+                if (!pending->payload.pipeline)
+                    return rhi::GraphicsPipelineHandle{};
+                return Register<rhi::GraphicsPipelineHandle>(m_graphicsPipelines, m_freeGraphicsPipeline,
+                                                             std::move(pending->payload));
+            },
+            [pending] { return pending->complete; },
+            [pending] { WaitForDeviceCallback(reinterpret_cast<uintptr_t>(pending.get())); }};
+}
+
+rhi::GraphicsPipelineHandle WebGpuRhiDevice::CreateGraphicsPipeline(
+    const rhi::GraphicsPipelineDesc &desc, std::shared_ptr<PendingPipeline<GraphicsPipelinePayload>> *preparation)
 {
     if (desc.raster.polygonMode != rhi::PolygonMode::Fill || desc.raster.lineWidth != 1.0f ||
         desc.raster.cullMode == rhi::CullMode::FrontAndBack) {
@@ -935,17 +985,23 @@ rhi::GraphicsPipelineHandle WebGpuRhiDevice::CreateGraphicsPipeline(const rhi::G
             return {};
         }
         payload.layoutHandles[index] = desc.bindingLayouts[index];
-        if (index == WebPushConstantGroup)
+        if (index == WebPushConstantGroup) {
             payload.rootHasResources = layout->desc.entryCount != 0;
-        payload.layouts[index] = index == WebPushConstantGroup && desc.pushConstantBytes > 0
-                                     ? CreateNativeBindingLayout(layout->desc, true)
-                                     : layout->layout;
+            payload.rootHasDynamicUniform = layout->dynamicUniformBinding.has_value();
+        }
+        if (index == WebPushConstantGroup && desc.pushConstantBytes > 0) {
+            payload.layouts[index] = CreateNativeBindingLayout(layout->desc, true, layout->dynamicUniformBinding);
+            payload.rootLayoutId = m_nextRootLayoutId++;
+        } else {
+            payload.layouts[index] = layout->layout;
+        }
         if (!payload.layouts[index])
             return {};
     }
     if (desc.pushConstantBytes > 0 && payload.layoutCount == 0) {
         rhi::BindingLayoutDesc empty;
         payload.layouts[0] = CreateNativeBindingLayout(empty, true);
+        payload.rootLayoutId = m_nextRootLayoutId++;
         payload.layoutCount = 1;
     }
 
@@ -1030,6 +1086,26 @@ rhi::GraphicsPipelineHandle WebGpuRhiDevice::CreateGraphicsPipeline(const rhi::G
     if (desc.renderingSignature.depthFormat != rhi::PixelFormat::Undefined)
         native.depthStencil = &depthState;
     RecordGraphicsPipelineCreationAttempt();
+    if (preparation) {
+        auto pending = std::make_shared<PendingPipeline<GraphicsPipelinePayload>>();
+        pending->payload = std::move(payload);
+        *preparation = pending;
+        MeasureShaderBuild(ShaderBuildPhase::GraphicsPipeline, [&] {
+            return m_device.CreateRenderPipelineAsync(
+                &native, wgpu::CallbackMode::AllowSpontaneous,
+                [pending](wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline pipeline,
+                          wgpu::StringView message) {
+                    if (status == wgpu::CreatePipelineAsyncStatus::Success)
+                        pending->payload.pipeline = std::move(pipeline);
+                    else
+                        pending->error.assign(message.data, message.length);
+                    pending->complete = true;
+                    SignalDeviceCallback(reinterpret_cast<uintptr_t>(pending.get()));
+                    EM_ASM({ Module.infernuxWakeFrame?.(); });
+                });
+        });
+        return {};
+    }
     payload.pipeline = MeasureShaderBuild(ShaderBuildPhase::GraphicsPipeline,
                                           [&] { return m_device.CreateRenderPipeline(&native); });
     if (!payload.pipeline) {
@@ -1040,6 +1116,30 @@ rhi::GraphicsPipelineHandle WebGpuRhiDevice::CreateGraphicsPipeline(const rhi::G
 }
 
 rhi::ComputePipelineHandle WebGpuRhiDevice::CreateComputePipeline(const rhi::ComputePipelineDesc &desc)
+{
+    return CreateComputePipeline(desc, nullptr);
+}
+
+rhi::ComputePipelinePreparation WebGpuRhiDevice::PrepareComputePipeline(const rhi::ComputePipelineDesc &desc)
+{
+    std::shared_ptr<PendingPipeline<ComputePipelinePayload>> pending;
+    (void)CreateComputePipeline(desc, &pending);
+    if (!pending)
+        return {};
+    return {{}, [this, pending] {
+                if (!pending->error.empty())
+                    throw std::runtime_error("WebGPU compute pipeline preparation failed: " + pending->error);
+                if (!pending->payload.pipeline)
+                    return rhi::ComputePipelineHandle{};
+                return Register<rhi::ComputePipelineHandle>(m_computePipelines, m_freeComputePipeline,
+                                                            std::move(pending->payload));
+            },
+            [pending] { return pending->complete; },
+            [pending] { WaitForDeviceCallback(reinterpret_cast<uintptr_t>(pending.get())); }};
+}
+
+rhi::ComputePipelineHandle WebGpuRhiDevice::CreateComputePipeline(
+    const rhi::ComputePipelineDesc &desc, std::shared_ptr<PendingPipeline<ComputePipelinePayload>> *preparation)
 {
     const auto *shader = Resolve(m_shaderModules, desc.computeShader);
     if (!shader || desc.bindingLayoutCount > desc.bindingLayouts.size() || desc.pushConstantBytes > 256) {
@@ -1059,13 +1159,17 @@ rhi::ComputePipelineHandle WebGpuRhiDevice::CreateComputePipeline(const rhi::Com
         payload.layoutHandles[index] = desc.bindingLayouts[index];
         if (index == WebPushConstantGroup)
             payload.rootHasResources = layout->desc.entryCount != 0;
-        payload.layouts[index] = index == WebPushConstantGroup && desc.pushConstantBytes > 0
-                                     ? CreateNativeBindingLayout(layout->desc, true)
-                                     : layout->layout;
+        if (index == WebPushConstantGroup && desc.pushConstantBytes > 0) {
+            payload.layouts[index] = CreateNativeBindingLayout(layout->desc, true);
+            payload.rootLayoutId = m_nextRootLayoutId++;
+        } else {
+            payload.layouts[index] = layout->layout;
+        }
     }
     if (desc.pushConstantBytes > 0 && payload.layoutCount == 0) {
         rhi::BindingLayoutDesc empty;
         payload.layouts[0] = CreateNativeBindingLayout(empty, true);
+        payload.rootLayoutId = m_nextRootLayoutId++;
         payload.layoutCount = 1;
     }
     wgpu::PipelineLayoutDescriptor layoutDesc;
@@ -1076,6 +1180,26 @@ rhi::ComputePipelineHandle WebGpuRhiDevice::CreateComputePipeline(const rhi::Com
     native.compute.module = shader->module;
     native.compute.entryPoint = desc.entryPoint;
     RecordComputePipelineCreationAttempt();
+    if (preparation) {
+        auto pending = std::make_shared<PendingPipeline<ComputePipelinePayload>>();
+        pending->payload = std::move(payload);
+        *preparation = pending;
+        MeasureShaderBuild(ShaderBuildPhase::ComputePipeline, [&] {
+            return m_device.CreateComputePipelineAsync(
+                &native, wgpu::CallbackMode::AllowSpontaneous,
+                [pending](wgpu::CreatePipelineAsyncStatus status, wgpu::ComputePipeline pipeline,
+                          wgpu::StringView message) {
+                    if (status == wgpu::CreatePipelineAsyncStatus::Success)
+                        pending->payload.pipeline = std::move(pipeline);
+                    else if (message.length)
+                        pending->error.assign(message.data, message.length);
+                    pending->complete = true;
+                    SignalDeviceCallback(reinterpret_cast<uintptr_t>(pending.get()));
+                    EM_ASM({ Module.infernuxWakeFrame?.(); });
+                });
+        });
+        return {};
+    }
     payload.pipeline = MeasureShaderBuild(ShaderBuildPhase::ComputePipeline,
                                           [&] { return m_device.CreateComputePipeline(&native); });
     if (!payload.pipeline) {
@@ -1116,10 +1240,10 @@ bool WebGpuRhiDevice::ReadBuffer(rhi::BufferHandle handle, uint64_t offset, void
                     [&, token](wgpu::MapAsyncStatus value, wgpu::StringView) {
                         status = value;
                         ready = true;
-                        SignalReadback(token);
+                        SignalDeviceCallback(token);
                     });
     if (!ready)
-        WaitForReadback(token);
+        WaitForDeviceCallback(token);
     if (status != wgpu::MapAsyncStatus::Success) {
         SetError("WebGPU readback mapping failed");
         return false;
@@ -1150,6 +1274,48 @@ void WebGpuRhiDevice::Release(rhi::BufferHandle handle) noexcept
     ReleaseSlot(m_buffers, m_freeBuffer, handle);
 }
 
+void WebGpuRhiDevice::Release(rhi::BindGroupHandle handle) noexcept
+{
+    if (const auto *payload = Resolve(m_bindGroups, handle)) {
+        const uint64_t uid = payload->uid;
+        for (auto it = m_pushConstantBindGroups.begin(); it != m_pushConstantBindGroups.end();) {
+            if (it->first.groupUid == uid)
+                it = m_pushConstantBindGroups.erase(it);
+            else
+                ++it;
+        }
+    }
+    ReleaseSlot(m_bindGroups, m_freeBindGroup, handle);
+}
+
+void WebGpuRhiDevice::Release(rhi::GraphicsPipelineHandle handle) noexcept
+{
+    if (const auto *payload = Resolve(m_graphicsPipelines, handle); payload && payload->rootLayoutId != 0) {
+        const uint64_t rootLayoutId = payload->rootLayoutId;
+        for (auto it = m_pushConstantBindGroups.begin(); it != m_pushConstantBindGroups.end();) {
+            if (it->first.rootLayoutId == rootLayoutId)
+                it = m_pushConstantBindGroups.erase(it);
+            else
+                ++it;
+        }
+    }
+    ReleaseSlot(m_graphicsPipelines, m_freeGraphicsPipeline, handle);
+}
+
+void WebGpuRhiDevice::Release(rhi::ComputePipelineHandle handle) noexcept
+{
+    if (const auto *payload = Resolve(m_computePipelines, handle); payload && payload->rootLayoutId != 0) {
+        const uint64_t rootLayoutId = payload->rootLayoutId;
+        for (auto it = m_pushConstantBindGroups.begin(); it != m_pushConstantBindGroups.end();) {
+            if (it->first.rootLayoutId == rootLayoutId)
+                it = m_pushConstantBindGroups.erase(it);
+            else
+                ++it;
+        }
+    }
+    ReleaseSlot(m_computePipelines, m_freeComputePipeline, handle);
+}
+
 #define INFERNUX_WEB_RELEASE(Type, member, freeMember)                                                                 \
     void WebGpuRhiDevice::Release(rhi::Type##Handle handle) noexcept                                                   \
     {                                                                                                                  \
@@ -1161,9 +1327,6 @@ INFERNUX_WEB_RELEASE(TextureView, m_textureViews, m_freeTextureView)
 INFERNUX_WEB_RELEASE(Sampler, m_samplers, m_freeSampler)
 INFERNUX_WEB_RELEASE(ShaderModule, m_shaderModules, m_freeShaderModule)
 INFERNUX_WEB_RELEASE(BindingLayout, m_bindingLayouts, m_freeBindingLayout)
-INFERNUX_WEB_RELEASE(BindGroup, m_bindGroups, m_freeBindGroup)
-INFERNUX_WEB_RELEASE(GraphicsPipeline, m_graphicsPipelines, m_freeGraphicsPipeline)
-INFERNUX_WEB_RELEASE(ComputePipeline, m_computePipelines, m_freeComputePipeline)
 
 #undef INFERNUX_WEB_RELEASE
 
@@ -1177,7 +1340,7 @@ void WebGpuRhiDevice::PrepareRasterPass(const rhi::RasterPassDescription &descri
         auto &attachment = result.colors[i];
         attachment.view = GetNativeTextureView(source.view);
         attachment.resolveTarget = GetNativeTextureView(source.resolve);
-        attachment.loadOp = source.load == rhi::AttachmentLoad::Clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+        attachment.loadOp = source.load == rhi::AttachmentLoad::Load ? wgpu::LoadOp::Load : wgpu::LoadOp::Clear;
         attachment.storeOp =
             source.store == rhi::AttachmentStore::Store ? wgpu::StoreOp::Store : wgpu::StoreOp::Discard;
         std::array<double, 4> clear;
@@ -1216,29 +1379,48 @@ void WebGpuRhiDevice::PrepareRasterPass(const rhi::RasterPassDescription &descri
     }
 }
 
-rhi::CommandEncoder WebGpuRhiDevice::MakeCommandEncoder(WebGpuCommandEncoderContext &context,
-                                                        wgpu::CommandEncoder encoder) noexcept
+WebGpuCommandEncoderContext::~WebGpuCommandEncoderContext()
 {
-    context = {};
-    context.device = this;
-    context.encoder = std::move(encoder);
+    Reset();
+}
+
+void WebGpuCommandEncoderContext::Reset() noexcept
+{
+    for (const auto slab : pushConstantSlabs)
+        device->m_pushConstantSlabs[slab].inUse = false;
+    pushConstantSlabs.clear();
+    nextPushConstantSlot = 0;
+    encoder = nullptr;
+    device = nullptr;
+}
+
+rhi::CommandEncoder WebGpuRhiDevice::MakeCommandEncoder(WebGpuCommandEncoderContext &context)
+{
+    if (!context.encoder) {
+        context.device = this;
+        context.encoder = m_device.CreateCommandEncoder();
+    }
     return {&context, &s_commandDispatch};
 }
 
 rhi::GraphicsCommandEncoder WebGpuRhiDevice::MakeGraphicsCommandEncoder(WebGpuGraphicsCommandContext &context,
+                                                                        WebGpuCommandEncoderContext &recording,
                                                                         wgpu::RenderPassEncoder pass) noexcept
 {
     context = {};
     context.device = this;
+    context.recording = &recording;
     context.pass = std::move(pass);
     return {&context, &s_graphicsDispatch};
 }
 
 rhi::ComputeCommandEncoder WebGpuRhiDevice::MakeComputeCommandEncoder(WebGpuComputeCommandContext &context,
+                                                                      WebGpuCommandEncoderContext &recording,
                                                                       wgpu::ComputePassEncoder pass) noexcept
 {
     context = {};
     context.device = this;
+    context.recording = &recording;
     context.pass = std::move(pass);
     return {&context, &s_computeDispatch};
 }
@@ -1263,7 +1445,7 @@ void WebGpuRhiDevice::BeginRasterPass(void *raw, const rhi::RasterPassDescriptio
     native.descriptor.label = label;
     auto pass = context.encoder.BeginRenderPass(&native.descriptor);
     WebGpuGraphicsCommandContext graphicsContext;
-    const auto commands = context.device->MakeGraphicsCommandEncoder(graphicsContext, pass);
+    const auto commands = context.device->MakeGraphicsCommandEncoder(graphicsContext, context, pass);
     callback(callbackContext, commands);
     pass.End();
 }
@@ -1278,7 +1460,7 @@ void WebGpuRhiDevice::BeginComputePass(void *raw, const char *label, void *callb
     native.label = label;
     auto pass = context.encoder.BeginComputePass(&native);
     WebGpuComputeCommandContext computeContext;
-    const auto commands = context.device->MakeComputeCommandEncoder(computeContext, pass);
+    const auto commands = context.device->MakeComputeCommandEncoder(computeContext, context, pass);
     callback(callbackContext, commands);
     pass.End();
 }
@@ -1317,15 +1499,73 @@ wgpu::Sampler WebGpuRhiDevice::GetNativeSampler(rhi::SamplerHandle handle) const
     return payload ? payload->sampler : wgpu::Sampler{};
 }
 
-wgpu::Buffer WebGpuRhiDevice::CreatePushConstantBuffer(uint32_t byteSize, const void *data)
+std::pair<uint32_t, uint32_t> WebGpuRhiDevice::AllocatePushConstantSlice(WebGpuCommandEncoderContext &recording,
+                                                                     uint32_t byteSize, const void *data)
 {
-    wgpu::BufferDescriptor desc;
-    desc.size = AlignedUniformSize(byteSize);
-    desc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-    auto buffer = m_device.CreateBuffer(&desc);
-    if (buffer && data && byteSize > 0)
-        m_queue.WriteBuffer(buffer, 0, data, byteSize);
-    return buffer;
+    constexpr uint32_t kPushConstantStride = 256;
+    constexpr uint32_t kPushConstantSlotsPerSlab = 4096;
+
+    if (recording.pushConstantSlabs.empty() || recording.nextPushConstantSlot == kPushConstantSlotsPerSlab) {
+        const auto available = std::find_if(m_pushConstantSlabs.begin(), m_pushConstantSlabs.end(),
+                                            [](const auto &slab) { return !slab.inUse; });
+        const auto index = static_cast<uint32_t>(available - m_pushConstantSlabs.begin());
+        if (available == m_pushConstantSlabs.end()) {
+            wgpu::BufferDescriptor desc;
+            desc.size = uint64_t{kPushConstantSlotsPerSlab} * kPushConstantStride;
+            desc.usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+            auto buffer = m_device.CreateBuffer(&desc);
+            if (!buffer)
+                return {UINT32_MAX, 0};
+            m_pushConstantSlabs.push_back({std::move(buffer)});
+        }
+        recording.pushConstantSlabs.push_back(index);
+        m_pushConstantSlabs[index].inUse = true;
+        recording.nextPushConstantSlot = 0;
+    }
+
+    const auto index = recording.pushConstantSlabs.back();
+    const auto &slab = m_pushConstantSlabs[index];
+    const uint32_t offset = recording.nextPushConstantSlot++ * kPushConstantStride;
+    if (data && byteSize > 0) {
+        const uint32_t alignedBytes = static_cast<uint32_t>(AlignedUniformSize(byteSize));
+        if (alignedBytes == byteSize) {
+            m_queue.WriteBuffer(slab.buffer, offset, data, byteSize);
+        } else {
+            std::array<uint8_t, kPushConstantStride> scratch{};
+            std::memcpy(scratch.data(), data, byteSize);
+            m_queue.WriteBuffer(slab.buffer, offset, scratch.data(), alignedBytes);
+        }
+    }
+    return {index, offset};
+}
+
+wgpu::BindGroup WebGpuRhiDevice::AcquirePushConstantBindGroup(uint64_t rootLayoutId, wgpu::BindGroupLayout layout,
+                                                              const BindGroupPayload *group, uint32_t slabIndex)
+{
+    if (slabIndex >= m_pushConstantSlabs.size())
+        return {};
+    const PushBindGroupKey key{rootLayoutId, group ? group->uid : 0, slabIndex};
+    const auto found = m_pushConstantBindGroups.find(key);
+    if (found != m_pushConstantBindGroups.end())
+        return found->second;
+    auto created = CreateNativeBindGroup(group ? &group->desc : nullptr, layout, m_pushConstantSlabs[slabIndex].buffer);
+    if (!created)
+        return {};
+    m_pushConstantBindGroups.emplace(key, created);
+    return created;
+}
+
+wgpu::Buffer WebGpuRhiDevice::EnsureCopyScratch(uint64_t byteSize)
+{
+    if (m_copyScratch && m_copyScratchBytes >= byteSize)
+        return m_copyScratch;
+    const uint64_t allocBytes = std::max<uint64_t>(byteSize, 64 * 1024);
+    wgpu::BufferDescriptor descriptor;
+    descriptor.size = allocBytes;
+    descriptor.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
+    m_copyScratch = m_device.CreateBuffer(&descriptor);
+    m_copyScratchBytes = m_copyScratch ? allocBytes : 0;
+    return m_copyScratch;
 }
 
 void WebGpuRhiDevice::BindGraphicsGroup(WebGpuGraphicsCommandContext &context, uint32_t setIndex)
@@ -1336,12 +1576,20 @@ void WebGpuRhiDevice::BindGraphicsGroup(WebGpuGraphicsCommandContext &context, u
     const auto handle = context.groups[setIndex];
     const auto *group = Resolve(m_bindGroups, handle);
     if (setIndex == WebPushConstantGroup && pipeline->pushConstantBytes > 0) {
-        if (!context.pushConstantBuffer || (pipeline->rootHasResources && !group))
+        if (context.pushConstantSlab == UINT32_MAX || (pipeline->rootHasResources && !group))
             return;
-        auto native = CreateNativeBindGroup(group ? &group->desc : nullptr, pipeline->layouts[setIndex],
-                                            context.pushConstantBuffer);
-        if (native)
-            context.pass.SetBindGroup(setIndex, native);
+        if (pipeline->rootHasDynamicUniform && !context.groupOffsets[setIndex])
+            return;
+        auto native = AcquirePushConstantBindGroup(pipeline->rootLayoutId, pipeline->layouts[setIndex], group,
+                                                   context.pushConstantSlab);
+        if (!native)
+            return;
+        if (pipeline->rootHasDynamicUniform) {
+            const std::array<uint32_t, 2> offsets{*context.groupOffsets[setIndex], context.pushConstantOffset};
+            context.pass.SetBindGroup(setIndex, native, static_cast<size_t>(offsets.size()), offsets.data());
+        } else {
+            context.pass.SetBindGroup(setIndex, native, 1u, &context.pushConstantOffset);
+        }
     } else if (group) {
         const auto &offset = context.groupOffsets[setIndex];
         context.pass.SetBindGroup(setIndex, group->group, offset ? 1u : 0u, offset ? &*offset : nullptr);
@@ -1355,12 +1603,12 @@ void WebGpuRhiDevice::BindComputeGroup(WebGpuComputeCommandContext &context, uin
         return;
     const auto *group = Resolve(m_bindGroups, context.groups[setIndex]);
     if (setIndex == WebPushConstantGroup && pipeline->pushConstantBytes > 0) {
-        if (!context.pushConstantBuffer || (pipeline->rootHasResources && !group))
+        if (context.pushConstantSlab == UINT32_MAX || (pipeline->rootHasResources && !group))
             return;
-        auto native = CreateNativeBindGroup(group ? &group->desc : nullptr, pipeline->layouts[setIndex],
-                                            context.pushConstantBuffer);
+        auto native = AcquirePushConstantBindGroup(pipeline->rootLayoutId, pipeline->layouts[setIndex], group,
+                                                   context.pushConstantSlab);
         if (native)
-            context.pass.SetBindGroup(setIndex, native);
+            context.pass.SetBindGroup(setIndex, native, 1u, &context.pushConstantOffset);
     } else if (group) {
         context.pass.SetBindGroup(setIndex, group->group);
     }
@@ -1432,7 +1680,9 @@ void WebGpuRhiDevice::PushConstants(void *raw, rhi::GraphicsPipelineHandle pipel
     const auto *payload = context.device->Resolve(context.device->m_graphicsPipelines, pipeline);
     if (!payload || pipeline != context.pipeline || byteSize > payload->pushConstantBytes)
         return;
-    context.pushConstantBuffer = context.device->CreatePushConstantBuffer(byteSize, data);
+    const auto [slabIndex, offset] = context.device->AllocatePushConstantSlice(*context.recording, byteSize, data);
+    context.pushConstantSlab = slabIndex;
+    context.pushConstantOffset = offset;
     context.pushConstantBytes = byteSize;
     context.device->BindGraphicsGroup(context, WebPushConstantGroup);
 }
@@ -1558,7 +1808,9 @@ void WebGpuRhiDevice::PushComputeConstants(void *raw, rhi::ComputePipelineHandle
     const auto *payload = context.device->Resolve(context.device->m_computePipelines, pipeline);
     if (!payload || pipeline != context.pipeline || byteSize > payload->pushConstantBytes)
         return;
-    context.pushConstantBuffer = context.device->CreatePushConstantBuffer(byteSize, data);
+    const auto [slabIndex, offset] = context.device->AllocatePushConstantSlice(*context.recording, byteSize, data);
+    context.pushConstantSlab = slabIndex;
+    context.pushConstantOffset = offset;
     context.pushConstantBytes = byteSize;
     context.device->BindComputeGroup(context, WebPushConstantGroup);
 }
@@ -1586,10 +1838,9 @@ void WebGpuRhiDevice::CopyBuffer(void *raw, rhi::BufferHandle source, rhi::Buffe
         return;
     if (src == dst) {
         // WebGPU requires distinct buffers even for disjoint range copies.
-        wgpu::BufferDescriptor descriptor;
-        descriptor.size = region.byteSize;
-        descriptor.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst;
-        const auto temporary = context.device->m_device.CreateBuffer(&descriptor);
+        const auto temporary = context.device->EnsureCopyScratch(region.byteSize);
+        if (!temporary)
+            return;
         context.encoder.CopyBufferToBuffer(src->buffer, region.sourceOffset, temporary, 0, region.byteSize);
         context.encoder.CopyBufferToBuffer(temporary, 0, dst->buffer, region.destinationOffset, region.byteSize);
         return;
@@ -1661,23 +1912,31 @@ bool WebGpuRhiDevice::CopyTextureBuffer(void *raw, rhi::TextureHandle texture, r
     auto &context = *static_cast<WebGpuTransferCommandContext *>(raw);
     const auto *image = context.device->Resolve(context.device->m_textures, texture);
     const auto *buffer = context.device->Resolve(context.device->m_buffers, handle);
-    if (!image || !buffer || region.bufferOffset > buffer->byteSize ||
-        !region.Fits(image->desc.format, buffer->byteSize - region.bufferOffset)) {
+    const auto layout = image && buffer ? rhi::PrepareTextureBufferCopy(image->desc, buffer->usage, buffer->byteSize,
+                                                                         region, toBuffer)
+                                        : std::nullopt;
+    if (!layout) {
         context.device->SetError("invalid WebGPU texture-buffer copy region");
         return false;
     }
-    const auto rowBytes = region.bytesPerRow
-                              ? region.bytesPerRow
-                              : region.width * rhi::TextureBufferCopyRegion::TexelBytes(image->desc.format);
+    const bool depth = region.aspect == rhi::TextureAspect::Depth;
+    if (depth && !toBuffer) {
+        context.device->SetError("WebGPU cannot copy a buffer into this depth format");
+        return false;
+    }
+    const bool wholeMip = region.textureX == 0 && region.textureY == 0 && region.width == layout->mipWidth &&
+                          region.height == layout->mipHeight;
+    constexpr uint32_t kRowAlignment = 256;
+    const auto rowStride = layout->rowStride;
     wgpu::TexelCopyBufferInfo copyBuffer;
     copyBuffer.buffer = buffer->buffer;
     copyBuffer.layout.offset = region.bufferOffset;
-    if (region.height > 1 || region.bytesPerRow)
-        copyBuffer.layout.bytesPerRow = rowBytes;
+    if (region.height > 1)
+        copyBuffer.layout.bytesPerRow = rowStride;
     wgpu::TexelCopyTextureInfo copyTexture;
     copyTexture.texture = image->texture;
     copyTexture.mipLevel = region.textureMip;
-    copyTexture.origin = {0, 0, region.textureLayer};
+    copyTexture.origin = {region.textureX, region.textureY, region.textureLayer};
     copyTexture.aspect = ToWebAspect(region.aspect);
     wgpu::Extent3D size{region.width, region.height, 1};
     const auto copy = [&]() {
@@ -1686,21 +1945,43 @@ bool WebGpuRhiDevice::CopyTextureBuffer(void *raw, rhi::TextureHandle texture, r
         else
             context.encoder.CopyBufferToTexture(&copyBuffer, &copyTexture, &size);
     };
-    if ((region.height == 1 && !region.bytesPerRow) || rowBytes % 256 == 0) {
+    if ((!depth || wholeMip) && (region.height == 1 || rowStride % kRowAlignment == 0)) {
         copy();
-    } else if (region.aspect == rhi::TextureAspect::Color) {
+    } else if (!depth) {
         // Each one-row copy has an implicit stride and writes the exact packed
         // range. The caller's logical layout is identical on both devices.
         copyBuffer.layout.bytesPerRow = wgpu::kCopyStrideUndefined;
         size.height = 1;
         for (uint32_t row = 0; row < region.height; ++row) {
-            copyBuffer.layout.offset = region.bufferOffset + uint64_t(row) * rowBytes;
-            copyTexture.origin.y = row;
+            copyBuffer.layout.offset = region.bufferOffset + uint64_t(row) * rowStride;
+            copyTexture.origin.y = region.textureY + row;
             copy();
         }
     } else {
-        context.device->SetError("WebGPU packed depth transfer requires whole-image row alignment");
-        return false;
+        // WebGPU reads a whole depth mip layer. Pack only the requested
+        // rectangle into the caller's destination, on the same command encoder.
+        const auto texelBytes = rhi::TextureBufferCopyRegion::TexelBytes(image->desc.format);
+        const uint64_t mipRowBytes = uint64_t{layout->mipWidth} * texelBytes;
+        const uint64_t alignedStride = (mipRowBytes + kRowAlignment - 1) & ~(uint64_t{kRowAlignment} - 1);
+        const uint64_t sourceOffset = region.textureY * alignedStride + uint64_t{region.textureX} * texelBytes;
+        if (alignedStride > UINT32_MAX || sourceOffset % 4 || layout->rowBytes % 4 || rowStride % 4) {
+            context.device->SetError("WebGPU packed depth copy requires four-byte buffer rows");
+            return false;
+        }
+        const auto scratch = context.device->EnsureCopyScratch(alignedStride * layout->mipHeight);
+        if (!scratch)
+            return false;
+        copyBuffer.buffer = scratch;
+        copyBuffer.layout.offset = 0;
+        copyBuffer.layout.bytesPerRow = static_cast<uint32_t>(alignedStride);
+        copyTexture.origin.x = 0;
+        copyTexture.origin.y = 0;
+        size.width = layout->mipWidth;
+        size.height = layout->mipHeight;
+        copy();
+        for (uint32_t row = 0; row < region.height; ++row)
+            context.encoder.CopyBufferToBuffer(scratch, sourceOffset + row * alignedStride, buffer->buffer,
+                                               region.bufferOffset + uint64_t{row} * rowStride, layout->rowBytes);
     }
     return true;
 }

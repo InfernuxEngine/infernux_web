@@ -32,7 +32,9 @@
 #include <function/renderer/MaterialSamplerState.h>
 #include <function/renderer/RenderGraphWork.h>
 #include <function/renderer/RhiRenderGraph.h>
+#include <function/renderer/SceneDepthResolver.h>
 #include <function/renderer/RhiSceneRenderer.h>
+#include <function/renderer/lighting/ForwardPlusLightGrid.h>
 #include <function/renderer/TextureCompatibility.h>
 #include <function/renderer/TextureUploadBuilder.h>
 #include <function/renderer/gui/RhiScreenUIRenderer.h>
@@ -42,6 +44,7 @@
 #include <function/renderer/raytracing/RayTexturePageRenderer.h>
 #include <function/renderer/raytracing/RayWorldGeometry.h>
 #include <function/renderer/raytracing/RayWorldMaterials.h>
+#include <function/renderer/rhi/RhiBackend.h>
 #include <function/renderer/rhi/RhiBuffer.h>
 #include <function/renderer/rhi/RhiComputeHost.h>
 #include <function/renderer/rhi/RhiRenderTexture.h>
@@ -80,8 +83,10 @@ EM_JS(double, InfernuxWebAcceptancePauseFrame, (), {
 });
 
 EM_JS(int, InfernuxWebForceFallbackAdapter, (), {
-    return new URLSearchParams(globalThis.location.search).get("infernuxWebGpuAdapter") === "fallback" ? 1 : 0;
+    return Module["infernuxForceFallbackAdapter"] ? 1 : 0;
 });
+
+EM_JS(void, InfernuxWebReleaseStartupGraphics, (), { delete Module["infernuxStartupGraphics"]; });
 
 EM_JS(int, InfernuxWebHasVisibleCanvas, (), {
     const canvas = document.getElementById("canvas");
@@ -213,6 +218,7 @@ wgpu::Adapter g_adapter;
 wgpu::Device g_device;
 wgpu::Surface g_surface;
 std::unique_ptr<infernux::web::WebGpuRhiDevice> g_rhi;
+std::unique_ptr<infernux::rhi::Backend> g_backend;
 std::shared_ptr<infernux::rhi::ComputeHostServices> g_computeServices;
 std::unique_ptr<infernux::web::WebGpuComputeQueue> g_computeQueue;
 std::unique_ptr<infernux::rhi::ComputeHost> g_computeHost;
@@ -244,13 +250,32 @@ class FullscreenHost final : public infernux::FullscreenRendererHost
 };
 std::shared_ptr<FullscreenHost> g_fullscreenHost;
 std::shared_ptr<infernux::FullscreenPipelineCache> g_fullscreenPipelines;
+infernux::SceneDepthResolveCache g_depthResolvePrograms;
 infernux::FullscreenRenderer g_presentRenderer;
 struct ScreenCopy
 {
-    infernux::FullscreenPipelineEntry pipeline;
+    std::shared_ptr<infernux::FullscreenPipeline> pipeline;
     infernux::FullscreenParameters parameters;
 };
 std::array<std::optional<ScreenCopy>, 2> g_screenCopies;
+
+ScreenCopy &PrepareScreenCopy(bool displayEncoded, infernux::rhi::PixelFormat format)
+{
+    auto &copy = g_screenCopies[displayEncoded];
+    if (!copy) {
+        infernux::FullscreenPipelineKey key;
+        key.shaderName = displayEncoded ? "infernux/internal/fullscreen_blit" : "infernux/internal/display_encode";
+        key.program = g_fullscreenPipelines->AcquireProgram(key.shaderName);
+        key.colorFormats[0] = format;
+        key.useDynamicRendering = true;
+        std::vector<std::pair<std::string, infernux::ShaderParameterValue>> parameters;
+        if (!displayEncoded)
+            parameters.emplace_back("target_is_srgb", infernux::rhi::IsSrgbFormat(format));
+        copy.emplace(ScreenCopy{g_fullscreenPipelines->PreparePipeline(key),
+                                infernux::FullscreenRenderer::PrepareParameters(*key.program, parameters)});
+    }
+    return *copy;
+}
 struct CameraGraph
 {
     std::unique_ptr<infernux::RhiRenderGraph> graph;
@@ -400,6 +425,10 @@ struct ScreenImage
 };
 std::optional<ScreenImage> g_pendingScreenImage;
 infernux::rhi::SubmissionTicket g_firstGamePresentation;
+infernux::rhi::SubmissionTicket g_startupGameRender;
+std::weak_ptr<const infernux::RenderWorldFrame> g_sceneReplacementSource;
+infernux::rhi::SubmissionTicket g_sceneReplacementRender;
+bool g_startupGameEmpty = false;
 bool g_firstGameReady = false;
 bool g_screenFrameDue = true;
 std::array<infernux::rhi::SubmissionTicket, infernux::EngineConfig::kFrameSlotCapacity> g_foregroundFrames;
@@ -430,6 +459,7 @@ bool g_runtimeFrameFailed = false;
 bool g_lastForegroundSubmitted = false;
 bool g_viewportDirty = false;
 bool g_splashActive = false;
+infernux::RhiScreenUIRenderer::Commands g_splashCommands;
 double g_safeAreaLeft = 0.0;
 double g_safeAreaTop = 0.0;
 double g_safeAreaRight = 0.0;
@@ -552,22 +582,6 @@ bool VerifyPreloadedRuntime()
         return false;
     }
     std::printf("INFERNUX_WEB_PYTHON_ARCHIVE_READY bytes=%ld\n", byteSize);
-    return true;
-}
-
-bool VerifyNumericalRuntime()
-{
-    static constexpr char contract[] = "import os, sys\n"
-                                       "import numpy as _infernux_numpy\n"
-                                       "assert _infernux_numpy.__version__ == '2.2.5'\n"
-                                       "assert sys.platform == 'emscripten'\n"
-                                       "assert tuple(sys._emscripten_info.emscripten_version) == (4, 0, 10)\n"
-                                       "assert os.uname().machine == 'wasm32'\n";
-    if (PyRun_SimpleString(contract) != 0) {
-        PrintPythonError("numerical-runtime");
-        return false;
-    }
-    std::printf("INFERNUX_WEB_NUMPY_READY version=2.2.5 abi=cp313 platform=emscripten-4.0.10-wasm32\n");
     return true;
 }
 
@@ -1031,6 +1045,20 @@ bool CreateRhiServices()
     g_computeQueue = std::make_unique<infernux::web::WebGpuComputeQueue>(*g_rhi);
     g_computeHost = std::make_unique<infernux::rhi::ComputeHost>(*g_rhi, *g_computeQueue, g_computeServices);
     InfernuxWebSetComputeHost(g_computeHost.get());
+
+    // The Web Player now boots the same rhi::Backend contract as the desktop
+    // backend. Until the host moves its frame loop onto the neutral host, a
+    // failure here is reported but does not stop the existing Web path.
+    g_backend = infernux::rhi::CreateBackend();
+    infernux::rhi::BackendInit backendInit;
+    backendInit.nativeDevice = g_rhi.get();
+    backendInit.nativeSurface = &g_surface;
+    backendInit.presentationWidth = g_width;
+    backendInit.presentationHeight = g_height;
+    backendInit.presentationFormat = ToRhiFormat(g_surfaceFormat);
+    backendInit.framesInFlight = 2;
+    if (!g_backend || !g_backend->Initialize(backendInit))
+        std::fprintf(stderr, "INFERNUX_WEB_BACKEND_UNAVAILABLE\n");
     InfernuxWebSetFrameWork(&g_frameWork);
     auto &sceneManager = infernux::SceneManager::Instance();
     sceneManager.EnsureAuthoringWorld();
@@ -1074,8 +1102,6 @@ bool InitializePython()
 #endif
     Py_Initialize();
     if (!Py_IsInitialized())
-        return false;
-    if (!VerifyNumericalRuntime())
         return false;
 #if defined(INFERNUX_WEB_ENGINE_RUNTIME)
     if (PyRun_SimpleString("import _Infernux\n"
@@ -1127,30 +1153,37 @@ void SubmitRayTexturePages()
     if (!batch)
         return;
     try {
-        const auto ticket = g_computeQueue->SubmitGraphics(
-            [&] {
-                auto encoder = g_device.CreateCommandEncoder();
-                infernux::web::WebGpuCommandEncoderContext cmdContext{};
-                const auto rhiEncoder = g_rhi->MakeCommandEncoder(cmdContext, encoder);
-                for (const auto &slice : batch->Slices()) {
-                    auto raster = slice.draw->Raster();
-                    raster.colors[0].load = slice.FirstStripe() ? infernux::rhi::AttachmentLoad::Clear
-                                                                : infernux::rhi::AttachmentLoad::Load;
-                    bool recorded = false;
-                    rhiEncoder.RasterPass(
-                        raster, "RayTexturePageStripe", [&](const infernux::rhi::GraphicsCommandEncoder &commands) {
-                            commands.SetViewport(0.0f, 0.0f, static_cast<float>(raster.width),
-                                                 static_cast<float>(raster.height));
-                            commands.SetScissor(0, static_cast<int32_t>(slice.y), raster.width, slice.rowCount);
-                            recorded = slice.draw->Record(commands);
-                        });
-                    if (!recorded)
-                        throw std::runtime_error("Could not record a Web ray texture page stripe");
-                }
-                batch->MarkRecorded();
-                return encoder.Finish();
-            },
-            batch, batch->Receipt());
+        const auto recordPages = [&](const infernux::rhi::CommandEncoder &rhiEncoder) {
+            for (const auto &slice : batch->Slices()) {
+                auto raster = slice.draw->Raster();
+                raster.colors[0].load = slice.FirstStripe() ? infernux::rhi::AttachmentLoad::Clear
+                                                            : infernux::rhi::AttachmentLoad::Load;
+                bool recorded = false;
+                rhiEncoder.RasterPass(
+                    raster, "RayTexturePageStripe", [&](const infernux::rhi::GraphicsCommandEncoder &commands) {
+                        commands.SetViewport(0.0f, 0.0f, static_cast<float>(raster.width),
+                                             static_cast<float>(raster.height));
+                        commands.SetScissor(0, static_cast<int32_t>(slice.y), raster.width, slice.rowCount);
+                        recorded = slice.draw->Record(commands);
+                    });
+                if (!recorded)
+                    throw std::runtime_error("Could not record a Web ray texture page stripe");
+            }
+            batch->MarkRecorded();
+        };
+
+        infernux::rhi::SubmissionTicket ticket;
+        if (g_backend) {
+            ticket = g_backend->SubmitGraphics(recordPages, batch, batch->Receipt());
+        } else {
+            infernux::web::WebGpuCommandEncoderContext recording;
+            ticket = g_computeQueue->SubmitGraphics(
+                [&] {
+                    recordPages(g_rhi->MakeCommandEncoder(recording));
+                    return recording.Finish();
+                },
+                batch, batch->Receipt());
+        }
         if (ticket.IsValid() && g_worldRayMaterials->AcceptPageBatch(*batch))
             return;
     } catch (const std::exception &error) {
@@ -1245,7 +1278,9 @@ void Frame(bool synchronizeScreen)
 #endif
     PollGamepads();
     if (g_tick != nullptr && !g_runtimeFrameFailed && acceptLogic) {
-        PyObject *result = PyObject_CallFunction(g_tick, "d", deltaSeconds);
+        const bool gameReady = g_startupGameEmpty ||
+            (g_startupGameRender.IsValid() && g_computeQueue->IsComplete(g_startupGameRender));
+        PyObject *result = PyObject_CallFunction(g_tick, "di", deltaSeconds, int(gameReady));
         if (result == nullptr) {
             PrintPythonError("frame");
             g_runtimeFrameFailed = true;
@@ -1261,8 +1296,11 @@ void Frame(bool synchronizeScreen)
             if (splashActive < 0) {
                 PrintPythonError("frame-result");
                 g_runtimeFrameFailed = true;
-            } else
+            } else {
                 g_splashActive = splashActive == 1;
+                g_splashCommands = g_splashActive ? g_screenUIRenderer.RecordCommands()
+                                                 : infernux::RhiScreenUIRenderer::Commands{};
+            }
             Py_DECREF(result);
         }
     }
@@ -1280,10 +1318,11 @@ void Frame(bool synchronizeScreen)
             (void)g_frameWork.AdvanceDependency(g_worldRayMaterials->PreparationSource(), gpuAvailability);
     }
     g_frameWork.AdvanceEarly();
-    if (!g_runtimeFrameFailed && acceptLogic && !g_splashActive) {
+    if (!g_runtimeFrameFailed && acceptLogic) {
         auto &sceneManager = infernux::SceneManager::Instance();
         const float delta = static_cast<float>(deltaSeconds);
-        if (!acceptanceClockEnabled || CanAdmitAcceptanceFrame(sceneManager.CurrentWorld()))
+        if (sceneManager.GetPrimaryRuntimeWorld() &&
+            (!acceptanceClockEnabled || CanAdmitAcceptanceFrame(sceneManager.CurrentWorld())))
             sceneManager.ServiceRuntimeFrames(g_frameWork, delta, acceptanceClockEnabled);
     }
 #endif
@@ -1295,7 +1334,7 @@ void Frame(bool synchronizeScreen)
         std::optional<StepScreenSubmission> step;
         const auto *primary = manager.GetPrimaryRuntimeWorld();
         std::shared_ptr<const infernux::RenderWorldPublication> worldFrame;
-        if (primary && !g_splashActive && !g_webGpuValidationFailed) {
+        if (primary && !g_webGpuValidationFailed) {
             worldFrame = bridge.AcquireLatestDisplayPublication(primary->id);
             if (!g_stepScreen && primary->simulation.stepFrameOpen && !primary->simulation.pausedStepPending) {
                 auto completed = bridge.AcquireLatestRuntimePublication(primary->id);
@@ -1313,7 +1352,7 @@ void Frame(bool synchronizeScreen)
         }
         static const std::vector<infernux::RenderViewData> noViews;
         const auto &views = worldFrame ? worldFrame->world->Views() : noViews;
-        const bool particleWork = !g_splashActive && g_particleRuntimeReady && g_particleRuntime.HasPendingGpuWork();
+        const bool particleWork = primary && g_particleRuntimeReady && g_particleRuntime.HasPendingGpuWork();
         if (!screenDue && !step && !particleWork && std::none_of(views.begin(), views.end(), [](const auto &view) {
                 return static_cast<bool>(view.outputGeneration);
             }))
@@ -1326,6 +1365,13 @@ void Frame(bool synchronizeScreen)
             infernux::BuildEngineFrameGlobals(g_shaderTimeSeconds, shaderDelta, shaderDelta, g_shaderFrameIndex++);
         g_screenUIRenderer.StageFrame(shaderFrame, g_width, g_height);
         g_sceneRenderer.StageFrame(shaderFrame);
+
+        infernux::web::WebGpuCommandEncoderContext recording;
+        if (particleWork) {
+            // Recording simulation also publishes which outputs are visible this frame.
+            if (!g_particleRuntime.RecordSimulation(g_rhi->MakeCommandEncoder(recording)))
+                throw std::runtime_error(g_particleRuntime.LastError());
+        }
 
         struct CapturedCamera
         {
@@ -1371,7 +1417,7 @@ void Frame(bool synchronizeScreen)
             state.lastFrame = g_shaderFrameIndex;
             if (!state.graph) {
                 state.graph = std::make_unique<infernux::RhiRenderGraph>(
-                    *g_rhi, g_fullscreenHost, g_computeHost.get(), g_fullscreenPipelines);
+                    *g_rhi, g_fullscreenHost, g_depthResolvePrograms, g_computeHost.get(), g_fullscreenPipelines);
             }
             if (!state.particleView) {
                 state.particleView = std::make_unique<infernux::particle::RhiParticleViewExecutor>(
@@ -1383,6 +1429,8 @@ void Frame(bool synchronizeScreen)
                 ++requiredStepViews;
             const auto outputRevision = output ? output->revision : 0;
             if (state.source != plan->graph || state.outputRevision != outputRevision) {
+                const bool sameSourceTopology = state.source && state.description && state.outputRevision == outputRevision &&
+                                                infernux::RenderGraphTopologyEquals(*state.source, *plan->graph);
                 state.source = plan->graph;
                 state.outputRevision = outputRevision;
                 const auto colorFormat = output ? output->description.colorFormat : infernux::rhi::PixelFormat::RGBA16SFloat;
@@ -1391,13 +1439,15 @@ void Frame(bool synchronizeScreen)
                 state.description = std::make_shared<infernux::RenderGraphDescription>(infernux::NormalizeRenderGraphForOutput(
                     *plan->graph, static_cast<bool>(output), samples, colorFormat,
                     [](const auto &name) { return g_fullscreenPipelines->AcquireProgram(name); }));
-                const auto &buffers = state.description->buffers;
-                state.requiresWorldRayGeometry = std::any_of(buffers.begin(), buffers.end(), [](const auto &buffer) {
-                    return buffer.frameBuffer == infernux::GraphFrameBuffer::WorldRayGeometry ||
-                           buffer.frameBuffer == infernux::GraphFrameBuffer::WorldRayMeshes;
-                });
-                if (!state.requiresWorldRayGeometry)
-                    state.rayPublication.reset();
+                if (!sameSourceTopology) {
+                    const auto &buffers = state.description->buffers;
+                    state.requiresWorldRayGeometry = std::any_of(buffers.begin(), buffers.end(), [](const auto &buffer) {
+                        return buffer.frameBuffer == infernux::GraphFrameBuffer::WorldRayGeometry ||
+                               buffer.frameBuffer == infernux::GraphFrameBuffer::WorldRayMeshes;
+                    });
+                    if (!state.requiresWorldRayGeometry)
+                        state.rayPublication.reset();
+                }
                 auto rayMaterialCode = infernux::ResolveGraphRayLitProgram(*state.description);
                 if (state.rayMaterialCode != rayMaterialCode) {
                     state.rayMaterialCode = std::move(rayMaterialCode);
@@ -1453,7 +1503,8 @@ void Frame(bool synchronizeScreen)
             infernux::raytracing::RayWorldGeometryBinding rays;
             if (texturesReady && state.requiresWorldRayGeometry) {
                 if (!g_worldRayGeometry)
-                    g_worldRayGeometry = std::make_unique<infernux::raytracing::RayWorldGeometry>(g_frameWork, *g_rhi);
+                    g_worldRayGeometry = std::make_unique<infernux::raytracing::RayWorldGeometry>(
+                        g_frameWork, *g_rhi, *g_computeQueue);
                 rays = g_worldRayGeometry->Acquire(plan->world, state.rayPublication);
             }
             infernux::raytracing::RayWorldMaterialBinding materials;
@@ -1463,7 +1514,9 @@ void Frame(bool synchronizeScreen)
                     constexpr uint64_t atlasByteBudget = 64ULL * 1024 * 1024;
                     g_worldRayMaterials = std::make_unique<RayWorldMaterials>(
                         g_frameWork, *g_rhi,
-                        [](const auto &material, const auto *parameters, auto name) {
+                        // WebSceneTextures owns the pending load and keeps its uploaded image resident.
+                        [](const auto &material, const auto *parameters, auto name,
+                           const std::shared_ptr<RaySourceTextureLease> &) {
                             return g_sceneRenderer.ResolveRayLitTexture(material, parameters, name);
                         },
                         [](RayTexturePageClass pageClass) {
@@ -1481,8 +1534,8 @@ void Frame(bool synchronizeScreen)
                                                          database ? database->GetQueryGeneration() : 0,
                                                          state.rayMaterialRequest);
             }
-            if (!texturesReady || rays.pending || (state.rayMaterialCode && !materials.value)) {
-                waitingForWorldRays |= rays.pending || materials.pending;
+            waitingForWorldRays |= rays.pending || materials.pending;
+            if (!texturesReady) {
                 infernux::RenderViewAccess access;
                 access.viewId = graphView.id;
                 access.screenOutputId = output ? 0 : cameraView.worldId;
@@ -1521,11 +1574,19 @@ void Frame(bool synchronizeScreen)
                 infernux::ResolveGraphCameraClear(*state.description, cameraView.clearFlags,
                                                   inx::color::SrgbToLinear(cameraView.backgroundColor)),
                 destination, cameraView.rect, sampleParticleDepth,
-                g_sceneRenderer.CollectMaterialTextureReads(*plan, *state.description));
+                g_sceneRenderer.CollectMaterialTextureReads(*plan, *state.description),
+                g_particleRuntimeReady && g_particleRenderingEnabledForDiagnostics
+                    ? state.particleView->PrepareGraphWork() : nullptr);
             if (rebuilt && state.viewGlobals.IsValid())
                 g_particleRuntime.ReleaseView(state.viewGlobals);
             state.graph->UpdateParameters(plan->parameters);
             accesses.push_back(state.graph->GetResourceAccess());
+            accesses.back().admitted &= g_sceneRenderer.Prepare(*plan, *state.graph);
+            accesses.back().admitted &= g_screenUIRenderer.PrepareViewPipelines(*plan, *state.graph);
+            if (g_particleRuntimeReady && g_particleRenderingEnabledForDiagnostics)
+                accesses.back().admitted &=
+                    state.particleView->PreparePipelines(*state.graph, cameraView, g_sceneRenderer.ViewLayout());
+            accesses.back().admitted &= !rays.pending && (!state.rayMaterialCode || bool(materials.value));
             accesses.back().screenOutputId = output ? 0 : cameraView.worldId;
             captured.push_back({plan, &state, std::move(rays), std::move(materials.value)});
         }
@@ -1547,7 +1608,13 @@ void Frame(bool synchronizeScreen)
             if (plan->view->outputGeneration)
                 continue;
             const auto &stack = screenStacks.at(plan->world->WorldId());
-            accesses[index].admitted &= stack.issue == GameScreenColorIssue::None;
+            if (stack.issue == GameScreenColorIssue::None) {
+                const auto &copy = PrepareScreenCopy(captured[index].state->description->outputDisplayEncoded,
+                                                     ToRhiFormat(g_surfaceFormat));
+                accesses[index].admitted &= copy.pipeline->TryPublish();
+            } else {
+                accesses[index].admitted = false;
+            }
         }
         infernux::RenderViewSchedule schedule;
         try {
@@ -1566,31 +1633,11 @@ void Frame(bool synchronizeScreen)
 
         const auto composition = ScreenComposition();
         const auto compositionView = composition->color->GetView();
-        wgpu::CommandEncoder encoder;
-        if (particleWork) {
-            encoder = g_device.CreateCommandEncoder();
-            infernux::web::WebGpuCommandEncoderContext cmdContext{};
-            if (!g_particleRuntime.RecordSimulation(g_rhi->MakeCommandEncoder(cmdContext, encoder)))
-                throw std::runtime_error(g_particleRuntime.LastError());
-        }
         const auto composite = [&](const infernux::rhi::CommandEncoder &rhiEncoder,
                                    const infernux::rhi::TextureResource &color,
                                    const infernux::FullscreenViewResources &resources, const glm::uvec4 &rect,
                                    bool displayEncoded, bool clear) {
-            auto &copy = g_screenCopies[displayEncoded];
-            if (!copy) {
-                infernux::FullscreenPipelineKey key;
-                key.shaderName =
-                    displayEncoded ? "infernux/internal/fullscreen_blit" : "infernux/internal/display_encode";
-                key.program = g_fullscreenPipelines->AcquireProgram(key.shaderName);
-                key.colorFormats[0] = ToRhiFormat(g_surfaceFormat);
-                key.useDynamicRendering = true;
-                std::vector<std::pair<std::string, infernux::ShaderParameterValue>> parameters;
-                if (!displayEncoded)
-                    parameters.emplace_back("target_is_srgb", infernux::rhi::IsSrgbFormat(key.colorFormats[0]));
-                copy.emplace(ScreenCopy{g_fullscreenPipelines->EnsurePipeline(key),
-                                        infernux::FullscreenRenderer::PrepareParameters(*key.program, parameters)});
-            }
+            const auto &copy = *g_screenCopies[displayEncoded];
             infernux::rhi::RasterPassDescription raster{};
             raster.width = g_width;
             raster.height = g_height;
@@ -1608,7 +1655,7 @@ void Frame(bool synchronizeScreen)
                     commands.SetViewport(static_cast<float>(rect.x), static_cast<float>(rect.y),
                                          static_cast<float>(rect.z), static_cast<float>(rect.w));
                     commands.SetScissor(static_cast<int32_t>(rect.x), static_cast<int32_t>(rect.y), rect.z, rect.w);
-                    g_presentRenderer.DrawProgram(commands, copy->pipeline, &input, copy->parameters, nullptr,
+                    g_presentRenderer.DrawProgram(commands, copy.pipeline->Entry(), &input, copy.parameters, nullptr,
                                                   resources);
                 });
         };
@@ -1627,18 +1674,19 @@ void Frame(bool synchronizeScreen)
             g_lastSampleCount = state.description->msaaSamples > 0 ? uint32_t(state.description->msaaSamples) : 1;
             if (capture.worldRayMaterials)
                 state.graph->UpdateRayHistory(*plan->world, capture.worldRayGeometry, capture.worldRayMaterials);
-            g_sceneRenderer.Prepare(*plan, *state.graph);
-            if (!encoder)
-                encoder = g_device.CreateCommandEncoder();
+            g_sceneRenderer.BeginRecording(*plan, *state.graph);
             const auto resources = g_sceneRenderer.FullscreenView();
             state.viewGlobals = resources.globals.buffer;
-            state.graph->PrepareWorkReads(capture.worldRayGeometry, capture.worldRayMaterials);
+            state.graph->PrepareWorkReads(g_sceneRenderer.CaptureGraphWorkViewBuffers(), capture.worldRayGeometry,
+                                          capture.worldRayMaterials);
+            infernux::rhi::RenderTextureInitializations initializations;
+            state.graph->CollectRenderTextureInitializations(initializations);
             const auto record = [&] {
-                infernux::web::WebGpuCommandEncoderContext cmdContext{};
-                const auto rhiEncoder = g_rhi->MakeCommandEncoder(cmdContext, encoder);
-                g_sceneRenderer.RecordPreparation(rhiEncoder);
-                if (g_particleRuntimeReady && g_particleRenderingEnabledForDiagnostics)
-                    state.particleView->RecordPreparation(rhiEncoder, cameraView);
+                const auto rhiEncoder = g_rhi->MakeCommandEncoder(recording);
+                infernux::rhi::RecordRenderTextureInitializations(rhiEncoder, initializations);
+                const auto particleFrame = g_particleRuntimeReady && g_particleRenderingEnabledForDiagnostics
+                    ? state.particleView->GraphFrame(cameraView) : std::nullopt;
+                const auto forwardPlus = g_sceneRenderer.ForwardPlusWork();
                 state.graph->Record(
                     rhiEncoder, resources, capture.worldRayGeometry, capture.worldRayMaterials.get(),
                     [&](const infernux::rhi::GraphicsCommandEncoder &commands, const auto &command, const auto &raster,
@@ -1646,7 +1694,7 @@ void Frame(bool synchronizeScreen)
                         using Type = infernux::GraphCommandType;
                         switch (command.type) {
                         case Type::DrawRenderers:
-                            g_sceneRenderer.Record(commands, command, target, sunShadowMask);
+                            g_sceneRenderer.Record(commands, command, sunShadowMask);
                             if (g_particleRuntimeReady && g_particleRenderingEnabledForDiagnostics &&
                                 !command.rendererSelection && !command.overrideMaterialValue)
                                 (void)state.particleView->RecordDraw(
@@ -1656,10 +1704,10 @@ void Frame(bool synchronizeScreen)
                                     particleDepth && infernux::rhi::IsDepthFormat(particleDepth->GetFormat()));
                             break;
                         case Type::DrawSkybox:
-                            g_sceneRenderer.Record(commands, command, target, sunShadowMask);
+                            g_sceneRenderer.Record(commands, command, sunShadowMask);
                             break;
                         case Type::DrawShadowCasters:
-                            g_sceneRenderer.Record(commands, command, target, sunShadowMask);
+                            g_sceneRenderer.Record(commands, command, sunShadowMask);
                             if (g_particleRuntimeReady && g_particleRenderingEnabledForDiagnostics)
                                 (void)state.particleView->RecordDraw(
                                     commands, cameraView, g_sceneRenderer.ParticleView(sunShadowMask), target,
@@ -1676,20 +1724,22 @@ void Frame(bool synchronizeScreen)
                         default:
                             throw std::invalid_argument("Unexpected non-raster command in a render pass");
                         }
-                    });
+                    }, &forwardPlus, g_sceneRenderer.VisibilityWork(), particleFrame ? &*particleFrame : nullptr);
                 if (!output) {
                     composite(rhiEncoder, *state.graph->Output(), resources,
                               infernux::RasterViewportRect(cameraView.rect, g_width, g_height),
                               state.description->outputDisplayEncoded, !rendered);
                     rendered = true;
                 }
-                return encoder.Finish();
+                return recording.Finish();
             };
             auto publication = state.graph->PreparePublication(g_graphServices.interests,
                                                                [] { return g_sceneRenderer.CaptureViewSample(); });
             auto storage = std::make_shared<CameraSubmission>(CameraSubmission{
                 state.graph->RetainWorkStorage(), plan, capture.worldRayGeometry, capture.worldRayMaterials});
             const auto ticket = g_computeQueue->SubmitGraphics(record, std::move(storage));
+            if (ticket.IsValid())
+                infernux::rhi::AcceptRenderTextureInitializations(initializations);
             frameTicket = ticket;
             submitted = true;
             if (publication)
@@ -1702,17 +1752,30 @@ void Frame(bool synchronizeScreen)
             if (step && !output)
                 --requiredStepViews;
             g_sceneRenderer.AcceptView();
-            encoder = nullptr;
+            recording.Reset();
         }
         if (rendered)
             g_lastSubmittedScreenFrame = g_shaderFrameIndex;
-        const bool emptyScreen = screenDue && !selectedScreen && !scheduleRejected;
+        if (rendered && !g_startupGameRender.IsValid())
+            g_startupGameRender = lastScreenSubmission;
+        if (rendered && primary->simulation.scenePresentation == infernux::RuntimeWorld::ScenePresentation::AwaitPixels &&
+            g_sceneReplacementSource.lock() != worldFrame->world) {
+            g_sceneReplacementSource = worldFrame->world;
+            g_sceneReplacementRender = lastScreenSubmission;
+        }
+        const bool intentionallyEmpty = worldFrame && !worldFrame->HasScreenViews();
+        g_startupGameEmpty |= intentionallyEmpty;
+        bool emptyScreen = screenDue && (g_splashActive || (!selectedScreen && !scheduleRejected));
         infernux::CompletedUIFrame splashUI;
+        infernux::MaterialPassPipelineDescriptor splashTarget;
+        if (emptyScreen && g_splashActive) {
+            splashTarget.colorFormats = {ToRhiFormat(g_surfaceFormat)};
+            splashUI = g_screenUIRenderer.CaptureCommands({}, g_splashCommands);
+            emptyScreen = splashUI && (g_screenUIRenderer.PrepareScreenPipelines(splashUI, 0, splashTarget) &
+                                       g_screenUIRenderer.PrepareScreenPipelines(splashUI, 1, splashTarget));
+        }
         if (emptyScreen) {
-            if (!encoder)
-                encoder = g_device.CreateCommandEncoder();
-            infernux::web::WebGpuCommandEncoderContext cmdContext{};
-            const auto rhiEncoder = g_rhi->MakeCommandEncoder(cmdContext, encoder);
+            const auto rhiEncoder = g_rhi->MakeCommandEncoder(recording);
             infernux::rhi::RasterPassDescription raster{};
             raster.width = g_width;
             raster.height = g_height;
@@ -1723,33 +1786,29 @@ void Frame(bool synchronizeScreen)
             raster.colors[0].clear = {0.0f, 0.0f, 0.0f, 1.0f};
             rhiEncoder.RasterPass(
                 raster, "SplashScreen", [&](const infernux::rhi::GraphicsCommandEncoder &commands) {
-                    if (g_splashActive) {
-                        infernux::MaterialPassPipelineDescriptor target;
-                        target.colorFormats = {ToRhiFormat(g_surfaceFormat)};
-                        splashUI = g_screenUIRenderer.CaptureCommands({});
-                        (void)g_screenUIRenderer.Render(splashUI, commands, 0, g_width, g_height, target);
-                        (void)g_screenUIRenderer.Render(splashUI, commands, 1, g_width, g_height, target);
+                    if (splashUI) {
+                        (void)g_screenUIRenderer.Render(splashUI, commands, 0, g_width, g_height, splashTarget);
+                        (void)g_screenUIRenderer.Render(splashUI, commands, 1, g_width, g_height, splashTarget);
                     }
                 });
         }
         ReleaseCameraViewsIf([](const CameraGraph &state) { return state.lastFrame + 1 < g_shaderFrameIndex; });
         g_screenUIRenderer.PruneUnusedMaterials();
-        if (encoder) {
+        if (recording) {
             std::shared_ptr<void> storage = composition->color;
             if (splashUI)
                 storage = std::make_shared<std::pair<decltype(composition->color), infernux::CompletedUIFrame>>(
                     composition->color, std::move(splashUI));
-            frameTicket = g_computeQueue->SubmitGraphics([&] { return encoder.Finish(); }, std::move(storage));
+            frameTicket = g_computeQueue->SubmitGraphics([&] { return recording.Finish(); }, std::move(storage));
             submitted = true;
         }
         if (step && lastScreenSubmission.IsValid() && requiredStepViews == 0) {
             step->ticket = lastScreenSubmission;
             g_stepScreen = *step;
         }
-        if (rendered || emptyScreen) {
-            const bool intentionallyEmpty = !g_splashActive && worldFrame && !worldFrame->HasScreenViews();
-            g_pendingScreenImage = ScreenImage{g_shaderFrameIndex - 1, rendered, rendered || intentionallyEmpty};
-        }
+        if (g_splashActive ? emptyScreen : (rendered || emptyScreen))
+            g_pendingScreenImage = ScreenImage{g_shaderFrameIndex - 1, rendered && !g_splashActive,
+                                               !g_splashActive && (rendered || intentionallyEmpty)};
         if (particleWork)
             g_particleRuntime.NotifySubmission(true);
         return submitted;
@@ -1837,6 +1896,15 @@ void StartSurface()
     infernux::SceneManager::Instance().SetRuntimeFramePublicationCallbacks(
         [](auto &world) { return PublishWorldRenderFrame(world, false); }, RetireWorldRenderState,
         [](auto &world) { return PublishWorldRenderFrame(world, true); });
+    infernux::SceneManager::Instance().SetRuntimeFramePresentationCallback([](auto &world) {
+        if (world.simulation.scenePresentation == infernux::RuntimeWorld::ScenePresentation::Inactive ||
+            &world != infernux::SceneManager::Instance().GetPrimaryRuntimeWorld())
+            return true;
+        const auto frame = infernux::SceneRenderBridge::Instance().AcquireLatestRuntimePublication(world.id);
+        return frame && (!frame->HasScreenViews() ||
+                         (g_sceneReplacementSource.lock() == frame->world && g_sceneReplacementRender.IsValid() &&
+                          g_computeQueue->IsComplete(g_sceneReplacementRender)));
+    });
     std::printf("INFERNUX_WEBGPU_FULLSCREEN_RHI_READY\n");
     ResizeCanvas();
     emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, nullptr, false, OnResize);
@@ -1911,9 +1979,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE void infernux_web_frame(int present, int synchro
         }
         infernux::SceneManager::Instance().BindRuntimeFrameWork(g_frameWork);
         g_computeQueue->Collect();
+        infernux::PhysicsWorld::Instance().PollStartupGpuPrograms();
         if (!g_firstGameReady && g_firstGamePresentation.IsValid() &&
             g_computeQueue->IsComplete(g_firstGamePresentation)) {
             g_firstGameReady = true;
+            InfernuxWebReleaseStartupGraphics();
             std::printf("INFERNUX_WEB_FIRST_FRAME_READY\n");
         }
         if (g_stepScreen && g_computeQueue->IsComplete(g_stepScreen->ticket)) {
@@ -1967,12 +2037,30 @@ int main()
                 std::printf("INFERNUX_WEBGPU_ADAPTER_LIMITS bind_groups=%u storage_buffers=%u bindings=%u\n",
                             adapterLimits.maxBindGroups, adapterLimits.maxStorageBuffersPerShaderStage,
                             adapterLimits.maxBindingsPerBindGroup);
-                g_webGpuStorageBufferLimit = adapterLimits.maxStorageBuffersPerShaderStage;
-                requiredLimits.maxStorageBuffersPerShaderStage = g_webGpuStorageBufferLimit;
+                requiredLimits.maxStorageBuffersPerShaderStage = adapterLimits.maxStorageBuffersPerShaderStage;
                 requiredLimits.maxComputeWorkgroupStorageSize = adapterLimits.maxComputeWorkgroupStorageSize;
+                requiredLimits.maxComputeInvocationsPerWorkgroup = adapterLimits.maxComputeInvocationsPerWorkgroup;
+                requiredLimits.maxComputeWorkgroupSizeX = adapterLimits.maxComputeWorkgroupSizeX;
+                requiredLimits.maxComputeWorkgroupSizeY = adapterLimits.maxComputeWorkgroupSizeY;
+                requiredLimits.maxComputeWorkgroupSizeZ = adapterLimits.maxComputeWorkgroupSizeZ;
+                requiredLimits.maxStorageBufferBindingSize = adapterLimits.maxStorageBufferBindingSize;
+                requiredLimits.maxBufferSize = adapterLimits.maxBufferSize;
+                requiredLimits.maxUniformBufferBindingSize = adapterLimits.maxUniformBufferBindingSize;
+                requiredLimits.maxSampledTexturesPerShaderStage = adapterLimits.maxSampledTexturesPerShaderStage;
+                requiredLimits.maxStorageTexturesPerShaderStage = adapterLimits.maxStorageTexturesPerShaderStage;
                 requiredLimits.maxColorAttachmentBytesPerSample = adapterLimits.maxColorAttachmentBytesPerSample;
                 descriptor.requiredLimits = &requiredLimits;
-                std::printf("INFERNUX_WEBGPU_STORAGE_LIMIT negotiated=%u\n", g_webGpuStorageBufferLimit);
+            }
+            std::vector<wgpu::FeatureName> requiredFeatures;
+            for (const wgpu::FeatureName candidate :
+                 {wgpu::FeatureName::ShaderF16, wgpu::FeatureName::Subgroups,
+                  wgpu::FeatureName::TimestampQuery, wgpu::FeatureName::Float32Filterable}) {
+                if (g_adapter.HasFeature(candidate))
+                    requiredFeatures.push_back(candidate);
+            }
+            if (!requiredFeatures.empty()) {
+                descriptor.requiredFeatureCount = requiredFeatures.size();
+                descriptor.requiredFeatures = requiredFeatures.data();
             }
             descriptor.SetUncapturedErrorCallback(
                 [](const wgpu::Device &, wgpu::ErrorType type, wgpu::StringView errorMessage) {
@@ -1998,6 +2086,10 @@ int main()
                         return;
                     }
                     g_device = std::move(device);
+                    wgpu::Limits limits;
+                    if (g_device.GetLimits(&limits))
+                        g_webGpuStorageBufferLimit = limits.maxStorageBuffersPerShaderStage;
+                    std::printf("INFERNUX_WEBGPU_STORAGE_LIMIT negotiated=%u\n", g_webGpuStorageBufferLimit);
                     InfernuxWebStartRuntime();
                 });
         });

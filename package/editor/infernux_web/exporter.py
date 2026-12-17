@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import compileall
 import ast
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -218,7 +219,7 @@ class WebPlatformExporter(PlatformExporter):
             request.report("prepare", 0, 1, "Preparing Web Player staging")
             _prepare_web_staging(staging)
             game_name, player_assets, python_sources = _cook_web_player_assets(
-                request, staging
+                request, staging, compatible
             )
             _reject_unshipped_web_dependencies(
                 python_sources,
@@ -342,6 +343,7 @@ def _publish_web_player(
     from infernux.engine.player_dependencies import stage_engine_licenses
 
     notices = stage_engine_licenses(host_build / "licenses" / "infernux")
+    graphics_name = f"infernux-player.{revision}.graphics.json.gz"
     names = (
         "infernux-player.html",
         f"infernux-player.{revision}.js",
@@ -355,6 +357,7 @@ def _publish_web_player(
         "infernux.webmanifest",
         "infernux-branding.js",
         WEBGPU_CAPABILITY_FILENAME,
+        *((graphics_name,) if graphics_name in html else ()),
         *(path.relative_to(host_build).as_posix() for path in notices),
     )
     missing = [name for name in names if not (host_build / name).is_file()]
@@ -577,6 +580,7 @@ def _web_staging_directory(request: BuildRequest) -> Path:
 def _cook_web_player_assets(
     request: BuildRequest,
     staging: Path,
+    player_runtime_root: Path,
 ) -> tuple[str, Path, tuple[Path, ...]]:
     from infernux.engine.platform_content_cook import cook_platform_content
 
@@ -585,6 +589,7 @@ def _cook_web_player_assets(
     cooked = cook_platform_content(
         request,
         cook_root,
+        player_runtime_root=player_runtime_root,
         platform_host={
             "identity": "webgpu-cpython-wasm-player-host",
             "entry_point": "infernux-player.html",
@@ -1085,6 +1090,7 @@ _WEB_ENGINE_EXCLUDED_NAMES = frozenset(
         "__pycache__",
         "_runtime_modules",
         "_runtime_packs",
+        "inxphygpu.bin",
         "infernux.mcp.inxpkg",
         "official_packages",
         "player_runtime",
@@ -1150,10 +1156,17 @@ def _assemble_web_host(
 ) -> tuple[str, ...]:
     """Assemble project content around the plugin's immutable native payload."""
     from infernux.engine.player_package_native import write_pack
+    from infernux.engine.build.shader_programs import WEB_STARTUP_GRAPHICS_FILENAME
     runtime = Path(str(details["player_root"]))
+    recipes = staging / ".infernux-player-cook" / WEB_STARTUP_GRAPHICS_FILENAME
+    startup_graphics = None
+    if recipes.is_file():
+        startup_graphics = recipes.with_suffix(".json.gz")
+        startup_graphics.write_bytes(gzip.compress(recipes.read_bytes(), compresslevel=6, mtime=0))
     revision = _web_asset_revision(
         staging, player_assets, runtime, presentation=presentation,
         project_template_root=project_web_template,
+        startup_graphics=startup_graphics,
     )
     build_root = staging / "host-build"
     build_root.mkdir(parents=True)
@@ -1196,6 +1209,10 @@ def _assemble_web_host(
         "render_output": presentation["render_output"],
         "frame_pacing": presentation["frame_pacing"],
     }))
+    if startup_graphics is not None:
+        name = f"infernux-player.{revision}.graphics.json.gz"
+        shutil.copy2(startup_graphics, build_root / name)
+        loader = f'Module["infernuxGraphicsRecipesUrl"] = {json.dumps(name)};\n' + loader
     script = (f"<script>{loader}</script>\n"
               f'<script src="infernux-player.{revision}.js"></script>')
     (build_root / "infernux-player.html").write_text(
@@ -1212,6 +1229,7 @@ def _web_asset_revision(
     *,
     presentation: dict[str, object],
     project_template_root: Path | None = None,
+    startup_graphics: Path | None = None,
 ) -> str:
     """Hash every staged byte that can change the browser asset bundle."""
 
@@ -1233,6 +1251,8 @@ def _web_asset_revision(
     if project_template_root is not None:
         roots.append(("project-template", project_template_root))
     files: list[tuple[str, Path]] = []
+    if startup_graphics is not None:
+        files.append(("startup-graphics", startup_graphics))
     for label, root in roots:
         if not root.is_dir():
             raise RuntimeError(f"Web asset revision input is missing: {root}")

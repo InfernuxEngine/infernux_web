@@ -312,7 +312,7 @@ em++ "$probe_source" "$runtime_root/payload/numpy_builtin_registry.c" \
     "$cpython_build/Modules/_decimal/libmpdec/libmpdec.a" \
     "$cpython_build/Modules/_hacl/libHacl_Hash_SHA2.a" \
     -Wl,--start-group @"$runtime_root/numpy-link.rsp" -Wl,--end-group \
-    -sUSE_ZLIB=1 -sUSE_BZIP2=1 -sUSE_SQLITE3=1 -sFORCE_FILESYSTEM=1 \
+    -sMAIN_MODULE=2 -sUSE_ZLIB=1 -sUSE_BZIP2=1 -sUSE_SQLITE3=1 -sFORCE_FILESYSTEM=1 \
     -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=node -sEXIT_RUNTIME=1 \
     --preload-file "$cpython_build/usr/local@/usr/local" \
     --preload-file "$runtime_root/payload/site-packages@/usr/local/lib/python3.13/site-packages" \

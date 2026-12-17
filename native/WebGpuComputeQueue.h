@@ -41,6 +41,7 @@ class WebGpuComputeQueue final : public rhi::ComputeQueue
     [[nodiscard]] rhi::SubmissionTicket Record(const Recorder &record, rhi::ComputeSubmissionResources resources);
     rhi::SubmissionTicket Enqueue(const std::shared_ptr<Completion> &completion, wgpu::CommandBuffer commands);
     void RequireTicket(rhi::SubmissionTicket ticket) const;
+    void CollectCompleted();
     void FailPending() noexcept;
 
     WebGpuRhiDevice &m_device;

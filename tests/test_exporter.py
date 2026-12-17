@@ -7,7 +7,6 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from infernux.engine.game_builder import GameBuilder
-from infernux.engine.build.compute_cpu import build_cpu_compute_source
 from infernux_web.exporter import (
     _reject_unshipped_web_dependencies,
     _validate_web_python_payload,
@@ -60,6 +59,7 @@ def test_web_engine_python_staging_excludes_non_runtime_inputs(tmp_path: Path) -
             "runtime.py",
             "runtime.pyi",
             "native.pyd",
+            "InxPhyGpu.bin",
             "tests",
             "infernux.mcp.inxpkg",
             "game.obj",
@@ -69,6 +69,7 @@ def test_web_engine_python_staging_excludes_non_runtime_inputs(tmp_path: Path) -
     assert ignored == {
         "runtime.pyi",
         "native.pyd",
+        "InxPhyGpu.bin",
         "tests",
         "infernux.mcp.inxpkg",
     }
@@ -373,36 +374,54 @@ def test_web_static_kernel_is_accepted_for_cpu_cook(tmp_path: Path) -> None:
     )
 
 
-def test_web_compute_cook_vectorizes_work_items_and_atomics() -> None:
-    cooked = build_cpu_compute_source(
+def test_web_compute_cook_embeds_gpu_kernel_and_function_sources() -> None:
+    from types import SimpleNamespace
+    from infernux.engine.game_builder import GameBuilder
+
+    cooked = GameBuilder._cook_compute_source(
+        SimpleNamespace(include_jit_runtime=False),
         "import infernux as inx\n"
+        "@inx.compute.function\n"
+        "def scale_lane(v: float) -> float:\n"
+        "    return v * 2.0\n\n"
         "@inx.compute.kernel\n"
         "def gather(domain, output, target):\n"
         "    i = inx.compute.index(domain)\n"
-        "    inx.compute.atomic_add(output[target[i]], domain[i])\n"
+        "    inx.compute.atomic_add(output[target[i]], scale_lane(domain[i]))\n",
     )
 
-    assert "@inx.compute._cpu_kernel" in cooked
-    assert "target[:__inx_lane_" in cooked
-    assert "_inx_cpu_compute._cpu_atomic_add" in cooked
+    assert "__infernux_compute_sources__" in cooked
+    namespace: dict[str, object] = {}
+    exec(cooked.split("# <infernux-compute-source-metadata>\n", 1)[1], namespace)
+    records = namespace["__infernux_compute_sources__"]
+    assert isinstance(records, dict)
+    names = {key[0] for key in records}
+    assert names == {"scale_lane", "gather"}
 
 
-def test_web_compute_cook_preserves_ordered_loop_and_vectorized_domain_lanes() -> None:
-    cooked = build_cpu_compute_source(
+def test_web_compute_cook_strips_cpu_jit_decorators_and_warmups() -> None:
+    from types import SimpleNamespace
+    from infernux.engine.game_builder import GameBuilder
+
+    cooked = GameBuilder._cook_compute_source(
+        SimpleNamespace(include_jit_runtime=False),
         "import infernux as inx\n"
+        "@inx.jit.compile\n"
+        "def cpu_step(values):\n"
+        "    return values + 1.0\n\n"
+        "inx.jit.warmup(cpu_step, 1.0)\n"
         "@inx.compute.kernel\n"
         "def ordered(domain, output):\n"
         "    i = inx.compute.index(domain)\n"
         "    for lane in range(3):\n"
-        "        inx.compute.atomic_add(output[i, lane], 1.0)\n"
+        "        inx.compute.atomic_add(output[i, lane], 1.0)\n",
     )
 
-    assert "@inx.compute._cpu_kernel" in cooked
-    assert "for lane in range(3)" in cooked
-    assert (
-        "_inx_cpu_compute._cpu_atomic_add(output[:, lane], __inx_lane_"
-        in cooked
-    )
+    body = cooked.split("# <infernux-compute-source-metadata>\n", 1)[0]
+    assert "@inx.jit.compile" not in body
+    assert "inx.jit.warmup" not in body
+    assert "def cpu_step(values):" in body
+    assert "__infernux_compute_sources__" in cooked
 
 
 def test_web_kernel_contract_fixture_reports_implicit_receiver_with_identity(tmp_path: Path) -> None:

@@ -25,19 +25,22 @@ def test_native_texture_bridge_rejects_path_identity_fallback() -> None:
 
 
 def test_screen_and_world_ui_bind_groups_include_material_sampler_identity() -> None:
-    renderer = (ROOT / "native/WebScreenUIRenderer.cpp").read_text(encoding="utf-8")
+    gui_dir = ROOT.parents[2] / "cpp/infernux/function/renderer/gui"
+    renderer = (gui_dir / "RhiScreenUIRenderer.cpp").read_text(encoding="utf-8")
+    cache = (gui_dir / "RhiUIMaterialCache.cpp").read_text(encoding="utf-8")
     host = (ROOT / "native/InfernuxWebHostModule.cpp").read_text(encoding="utf-8")
     loader = (ROOT / "native/WebTextureAssetLoad.h").read_text(encoding="utf-8")
-    sampler = renderer.split("WebScreenUIRenderer::ResolveMaterialSampler", 1)[1].split(
-        "ImDrawList *WebScreenUIRenderer::DrawList", 1
+    sampler = renderer.split("RhiScreenUIRenderer::ResolveMaterialSampler", 1)[1].split(
+        "ImDrawList *RhiScreenUIRenderer::DrawList", 1
     )[0]
-    capture = renderer.split("WebScreenUIRenderer::CaptureCommands", 1)[1].split(
-        "bool WebScreenUIRenderer::Render(", 1
+    capture = renderer.split("RhiScreenUIRenderer::CaptureCommands(std::shared_ptr<const RenderWorldFrame> world, Commands source)", 1)[1].split(
+        "bool RhiScreenUIRenderer::Render(", 1
     )[0]
-    screen = renderer.split("bool WebScreenUIRenderer::Render(", 1)[1].split(
-        "bool WebScreenUIRenderer::RenderWorld(", 1
+    screen = renderer.split("bool RhiScreenUIRenderer::Render(", 1)[1].split(
+        "bool RhiScreenUIRenderer::RenderWorld(", 1
     )[0]
-    world = renderer.split("bool WebScreenUIRenderer::RenderWorld(", 1)[1]
+    world = renderer.split("bool RhiScreenUIRenderer::RenderWorld(", 1)[1]
+    bind_fn = cache.split("void RhiUIMaterialCache::Bind(", 1)[1]
 
     assert 'material->GetTextureSampler("albedo_map")' in sampler
     assert "key.push_back(':')" in sampler
@@ -45,10 +48,11 @@ def test_screen_and_world_ui_bind_groups_include_material_sampler_identity() -> 
     assert "ResolveMaterialSampler(binding, id)" in capture
     assert "textures.find(key)" in capture
     assert "textures.emplace(key," in capture
-    assert "snapshot->textures.push_back(override->second)" in capture
+    assert "snapshot->textures.push_back(overrideSampler->second)" in capture
     for draw_path in (screen, world):
-        assert "pass.SetBindGroup(3, captured.texture)" in draw_path
+        assert "captured.texture->handle" in draw_path
         assert "ResolveMaterialSampler(" not in draw_path
+    assert "commands.BindGroup(pipeline, 3, texture)" in bind_fn
     assert "m_data.filterMode = texture->GetFilterMode()" in loader
     assert "m_data.wrapMode = texture->GetWrapMode()" in loader
     assert "m_data.anisoLevel = texture->GetAnisoLevel()" in loader
@@ -103,7 +107,9 @@ def test_native_text_bridge_preserves_clip_and_fallback_font_contract() -> None:
     measure_text = host.split("PyObject *ScreenUIMeasureText", 1)[1].split(
         "PyObject *ScreenUIResolveTexture", 1
     )[0]
-    renderer = (ROOT / "native/WebScreenUIRenderer.cpp").read_text(encoding="utf-8")
+    renderer = (
+        ROOT.parents[2] / "cpp/infernux/function/renderer/gui/RhiScreenUIRenderer.cpp"
+    ).read_text(encoding="utf-8")
 
     assert parser.index("if (value == nullptr)") < parser.index("PySequence_Fast(")
     assert "PyUnicode_Check(value) || PyBytes_Check(value)" in parser

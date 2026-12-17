@@ -2,6 +2,7 @@
 
 #include <function/renderer/rhi/RhiCommand.h>
 #include <function/renderer/rhi/RhiDevice.h>
+#include <function/renderer/rhi/RhiPipelinePreparation.h>
 #include <function/renderer/rhi/RhiRasterPass.h>
 #include <function/renderer/rhi/RhiTexture.h>
 #include <function/renderer/rhi/RhiUpload.h>
@@ -12,6 +13,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace infernux::web
@@ -27,6 +30,7 @@ inline constexpr uint32_t WebPushConstantBinding = rhi::RootConstantBinding;
 }
 
 class WebGpuRhiDevice;
+struct WebGpuCommandEncoderContext;
 
 struct WebGpuRasterPass
 {
@@ -46,6 +50,7 @@ struct WebGpuGraphicsCommandContext final
     };
 
     WebGpuRhiDevice *device = nullptr;
+    WebGpuCommandEncoderContext *recording = nullptr;
     wgpu::RenderPassEncoder pass;
     rhi::GraphicsPipelineHandle pipeline;
     std::array<rhi::BindGroupHandle, rhi::GraphicsPipelineDesc::MaxBindingLayouts> groups{};
@@ -56,17 +61,20 @@ struct WebGpuGraphicsCommandContext final
     uint64_t indexOffset = 0;
     uint64_t indexByteSize = 0;
     bool indexBound = false;
-    wgpu::Buffer pushConstantBuffer;
+    uint32_t pushConstantSlab = UINT32_MAX;
+    uint32_t pushConstantOffset = 0;
     uint32_t pushConstantBytes = 0;
 };
 
 struct WebGpuComputeCommandContext final
 {
     WebGpuRhiDevice *device = nullptr;
+    WebGpuCommandEncoderContext *recording = nullptr;
     wgpu::ComputePassEncoder pass;
     rhi::ComputePipelineHandle pipeline;
     std::array<rhi::BindGroupHandle, rhi::ComputePipelineDesc::MaxBindingLayouts> groups{};
-    wgpu::Buffer pushConstantBuffer;
+    uint32_t pushConstantSlab = UINT32_MAX;
+    uint32_t pushConstantOffset = 0;
     uint32_t pushConstantBytes = 0;
 };
 
@@ -80,8 +88,24 @@ struct WebGpuTransferCommandContext final
 
 struct WebGpuCommandEncoderContext final
 {
+    WebGpuCommandEncoderContext() = default;
+    ~WebGpuCommandEncoderContext();
+    WebGpuCommandEncoderContext(const WebGpuCommandEncoderContext &) = delete;
+    WebGpuCommandEncoderContext &operator=(const WebGpuCommandEncoderContext &) = delete;
+
+    explicit operator bool() const noexcept { return static_cast<bool>(encoder); }
+    [[nodiscard]] const wgpu::CommandEncoder &NativeEncoder() const noexcept { return encoder; }
+    [[nodiscard]] wgpu::CommandBuffer Finish() const { return encoder.Finish(); }
+    // After queue submission, subsequent writes on that queue can reuse the
+    // slabs. A recording discarded without submission can return them as well.
+    void Reset() noexcept;
+
+  private:
+    friend class WebGpuRhiDevice;
     WebGpuRhiDevice *device = nullptr;
     wgpu::CommandEncoder encoder;
+    std::vector<uint32_t> pushConstantSlabs;
+    uint32_t nextPushConstantSlot = 0;
 };
 
 class WebGpuRhiDevice final : public rhi::Device
@@ -113,7 +137,9 @@ class WebGpuRhiDevice final : public rhi::Device
     CreateBindingLayout(const rhi::BindingLayoutDesc &desc, std::optional<uint32_t> dynamicUniformBinding) override;
     [[nodiscard]] rhi::BindGroupHandle CreateBindGroup(const rhi::BindGroupDesc &desc) override;
     [[nodiscard]] rhi::GraphicsPipelineHandle CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc) override;
+    [[nodiscard]] rhi::GraphicsPipelinePreparation PrepareGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc) override;
     [[nodiscard]] rhi::ComputePipelineHandle CreateComputePipeline(const rhi::ComputePipelineDesc &desc) override;
+    [[nodiscard]] rhi::ComputePipelinePreparation PrepareComputePipeline(const rhi::ComputePipelineDesc &desc) override;
 
     bool WriteBuffer(rhi::BufferHandle handle, uint64_t offset, const void *data, uint64_t byteSize) override;
     /// Queue imported mip payloads before subsequent draws. Browser queue writes
@@ -132,11 +158,12 @@ class WebGpuRhiDevice final : public rhi::Device
     void Release(rhi::ComputePipelineHandle handle) noexcept override;
 
     void PrepareRasterPass(const rhi::RasterPassDescription &description, WebGpuRasterPass &result) const;
-    [[nodiscard]] rhi::CommandEncoder MakeCommandEncoder(WebGpuCommandEncoderContext &context,
-                                                         wgpu::CommandEncoder encoder) noexcept;
+    [[nodiscard]] rhi::CommandEncoder MakeCommandEncoder(WebGpuCommandEncoderContext &context);
     [[nodiscard]] rhi::GraphicsCommandEncoder MakeGraphicsCommandEncoder(WebGpuGraphicsCommandContext &context,
+                                                                         WebGpuCommandEncoderContext &recording,
                                                                          wgpu::RenderPassEncoder pass) noexcept;
     [[nodiscard]] rhi::ComputeCommandEncoder MakeComputeCommandEncoder(WebGpuComputeCommandContext &context,
+                                                                       WebGpuCommandEncoderContext &recording,
                                                                        wgpu::ComputePassEncoder pass) noexcept;
     [[nodiscard]] rhi::TransferCommandEncoder MakeTransferCommandEncoder(WebGpuTransferCommandContext &context,
                                                                          wgpu::CommandEncoder encoder) noexcept;
@@ -165,7 +192,7 @@ class WebGpuRhiDevice final : public rhi::Device
     {
         wgpu::Buffer buffer;
         uint64_t byteSize = 0;
-        wgpu::BufferUsage usage = wgpu::BufferUsage::None;
+        rhi::BufferUsageFlags usage = rhi::BufferUsageFlags::None;
         bool recyclableReadback = false;
     };
 
@@ -194,12 +221,14 @@ class WebGpuRhiDevice final : public rhi::Device
     {
         wgpu::BindGroupLayout layout;
         rhi::BindingLayoutDesc desc{};
+        std::optional<uint32_t> dynamicUniformBinding;
     };
 
     struct BindGroupPayload final
     {
         wgpu::BindGroup group;
         rhi::BindGroupDesc desc{};
+        uint64_t uid = 0;
     };
 
     struct GraphicsPipelinePayload final
@@ -209,9 +238,22 @@ class WebGpuRhiDevice final : public rhi::Device
         std::array<rhi::BindingLayoutHandle, rhi::GraphicsPipelineDesc::MaxBindingLayouts> layoutHandles{};
         uint32_t layoutCount = 0;
         uint32_t pushConstantBytes = 0;
+        uint64_t rootLayoutId = 0;
         bool rootHasResources = false;
+        bool rootHasDynamicUniform = false;
         uint32_t stencilReference = 0;
     };
+
+    template <typename Payload> struct PendingPipeline final
+    {
+        Payload payload;
+        std::string error;
+        bool complete = false;
+    };
+
+    [[nodiscard]] rhi::GraphicsPipelineHandle
+    CreateGraphicsPipeline(const rhi::GraphicsPipelineDesc &desc,
+                           std::shared_ptr<PendingPipeline<GraphicsPipelinePayload>> *preparation);
 
     struct ComputePipelinePayload final
     {
@@ -220,8 +262,42 @@ class WebGpuRhiDevice final : public rhi::Device
         std::array<rhi::BindingLayoutHandle, rhi::ComputePipelineDesc::MaxBindingLayouts> layoutHandles{};
         uint32_t layoutCount = 0;
         uint32_t pushConstantBytes = 0;
+        uint64_t rootLayoutId = 0;
         bool rootHasResources = false;
         rhi::BindingLayoutHandle resourceLayout;
+    };
+
+    [[nodiscard]] rhi::ComputePipelineHandle
+    CreateComputePipeline(const rhi::ComputePipelineDesc &desc,
+                          std::shared_ptr<PendingPipeline<ComputePipelinePayload>> *preparation);
+
+    struct PushConstantSlab final
+    {
+        wgpu::Buffer buffer;
+        bool inUse = false;
+    };
+
+    struct PushBindGroupKey final
+    {
+        uint64_t rootLayoutId = 0;
+        uint64_t groupUid = 0;
+        uint32_t slabIndex = 0;
+
+        bool operator==(const PushBindGroupKey &other) const noexcept
+        {
+            return rootLayoutId == other.rootLayoutId && groupUid == other.groupUid && slabIndex == other.slabIndex;
+        }
+    };
+
+    struct PushBindGroupKeyHash final
+    {
+        size_t operator()(const PushBindGroupKey &key) const noexcept
+        {
+            size_t h = std::hash<uint64_t>{}(key.rootLayoutId);
+            h ^= std::hash<uint64_t>{}(key.groupUid) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h ^= std::hash<uint32_t>{}(key.slabIndex) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
     };
 
     template <typename Payload> struct Slot final
@@ -246,7 +322,12 @@ class WebGpuRhiDevice final : public rhi::Device
                                                                   std::optional<uint32_t> dynamicUniformBinding = {});
     [[nodiscard]] wgpu::BindGroup CreateNativeBindGroup(const rhi::BindGroupDesc *desc, wgpu::BindGroupLayout layout,
                                                         wgpu::Buffer pushConstantBuffer);
-    [[nodiscard]] wgpu::Buffer CreatePushConstantBuffer(uint32_t byteSize, const void *data);
+    friend struct WebGpuCommandEncoderContext;
+    [[nodiscard]] std::pair<uint32_t, uint32_t> AllocatePushConstantSlice(WebGpuCommandEncoderContext &recording,
+                                                                       uint32_t byteSize, const void *data);
+    [[nodiscard]] wgpu::BindGroup AcquirePushConstantBindGroup(uint64_t rootLayoutId, wgpu::BindGroupLayout layout,
+                                                               const BindGroupPayload *group, uint32_t slabIndex);
+    [[nodiscard]] wgpu::Buffer EnsureCopyScratch(uint64_t byteSize);
     void BindGraphicsGroup(WebGpuGraphicsCommandContext &context, uint32_t setIndex);
     void BindComputeGroup(WebGpuComputeCommandContext &context, uint32_t setIndex);
     void SetError(std::string message);
@@ -337,6 +418,13 @@ class WebGpuRhiDevice final : public rhi::Device
     uint32_t m_freeBindGroup = UINT32_MAX;
     uint32_t m_freeGraphicsPipeline = UINT32_MAX;
     uint32_t m_freeComputePipeline = UINT32_MAX;
+
+    uint64_t m_nextRootLayoutId = 1;
+    uint64_t m_nextBindGroupUid = 1;
+    std::vector<PushConstantSlab> m_pushConstantSlabs;
+    std::unordered_map<PushBindGroupKey, wgpu::BindGroup, PushBindGroupKeyHash> m_pushConstantBindGroups;
+    wgpu::Buffer m_copyScratch;
+    uint64_t m_copyScratchBytes = 0;
 };
 
 } // namespace infernux::web

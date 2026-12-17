@@ -63,14 +63,16 @@ def test_browser_ui_input_uses_shared_world_projection():
 
 
 def test_text_preparation_publishes_font_atlas_before_ui_geometry():
-    renderer = (ROOT / "native/WebScreenUIRenderer.cpp").read_text(encoding="utf-8")
+    renderer = (
+        ROOT.parents[2] / "cpp/infernux/function/renderer/gui/RhiScreenUIRenderer.cpp"
+    ).read_text(encoding="utf-8")
     measure = renderer.split(
-        "std::pair<float, float> WebScreenUIRenderer::MeasureText", 1
-    )[1].split("uint64_t WebScreenUIRenderer::UploadTexture", 1)[0]
+        "std::pair<float, float> RhiScreenUIRenderer::MeasureText", 1
+    )[1].split("uint64_t RhiScreenUIRenderer::UploadTexture", 1)[0]
 
     assert measure.index("textlayout::LayoutText") < measure.index("RefreshFontAtlas()")
     assert "!ImGui::GetIO().Fonts->IsBuilt()" in measure
-    assert "Web UI font atlas publication failed during text preparation" in measure
+    assert "UI font atlas publication failed during text preparation" in measure
 
 
 def test_text_preparation_remeasures_cached_layouts_before_ui_geometry():
