@@ -94,14 +94,11 @@ def test_web_bootstrap_binds_guid_asset_api_to_player_memfs() -> None:
     assert runtime.index("AssetManager.initialize(_player_host)") < runtime.index(
         "session.configure_runtime_contract("
     )
-    assert runtime.index("session.configure_runtime_contract(") < runtime.index(
-        "PluginManager.startup("
-    )
     assert "session.load_scene(scene_path)" not in runtime
     assert "session.load_scene(_player_initial_scene_path)" not in runtime
     assert runtime.index("session.configure_runtime_contract(") < runtime.index(
-        "session.load_scene(scene_guid)"
-    )
+        "session.configure_startup_warmup("
+    ) < runtime.index("PluginManager.startup(") < runtime.index("session.queue_initial_scene(scene_guid)")
 
 
 def test_web_audio_gesture_is_queued_until_player_session_is_active() -> None:
