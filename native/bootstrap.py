@@ -10,7 +10,6 @@ import math
 import os
 import struct
 import sys
-import time
 from types import CodeType, ModuleType
 from typing import Any
 
@@ -19,6 +18,7 @@ _events: deque[tuple[str, dict[str, Any]]] = deque(maxlen=4096)
 _seen_event_kinds: set[str] = set()
 _frame_count = 0
 _player_session: Any = None
+_player_host: Any = None
 _player_scene_manager: Any = None
 _player_plugin_manager: Any = None
 _player_initial_scene_path = ""
@@ -29,7 +29,6 @@ _player_asset_database: Any = None
 _player_asset_count = 0
 _player_type_count = 0
 _player_initial_scene_name = ""
-_player_activated = False
 _pending_audio_activation = False
 _screen_width = 1
 _screen_height = 1
@@ -38,13 +37,14 @@ _screen_ui_texture_cache: Any = None
 _screen_ui_event_processor: Any = None
 _mouse_event_dispatcher: Any = None
 _input_scene_token: tuple[int, int] | None = None
-_screen_ui_snapshot_diagnostic: tuple[Any, ...] | None = None
 _web_splash: Any = None
+_web_activation_requested = False
 _runtime_api_installed = False
 _player_root = "/infernux/player"
 _player_python = f"{_player_root}/python/site-packages"
 _runtime_data_root = ""
-_web_render_settings_state: Any = None
+_runtime_package_root = ""
+_runtime_content_manifest: dict[str, Any] | None = None
 _RUNTIME_ASSET_CATALOG_SCHEMA = "infernux.runtime_asset_catalog"
 _RUNTIME_ASSET_CATALOG_FIELDS = frozenset(
     {"$schema", "player_host", "packages", "artifacts"}
@@ -55,7 +55,6 @@ _RUNTIME_PACKAGE_FIELDS = frozenset(
 # Browser/WASM does not ship the native Numba/LLVM payload.  Set the explicit
 # compatibility profile before project modules are imported.
 os.environ.setdefault("INFERNUX_WEB_RUNTIME", "1")
-os.environ.setdefault("INFERNUX_WEB_CPU_COMPUTE", "1")
 if os.path.isdir(_player_python) and _player_python not in sys.path:
     sys.path.insert(0, _player_python)
 if os.path.isdir(_player_root):
@@ -63,7 +62,7 @@ if os.path.isdir(_player_root):
 
 
 def _validate_runtime_asset_catalog(catalog: Any) -> list[dict[str, Any]]:
-    """Reject catalog drift before extracting any package into MEMFS."""
+    """Reject catalog drift before publishing any package in the VFS."""
 
     if (
         not isinstance(catalog, dict)
@@ -82,7 +81,9 @@ def _validate_runtime_asset_catalog(catalog: Any) -> list[dict[str, Any]]:
 
 
 def _prepare_cooked_player_content() -> str:
-    """Validate and extract packaged content into the browser filesystem."""
+    """Validate and mount packaged content without duplicating assets in MEMFS."""
+
+    global _runtime_package_root, _runtime_content_manifest
 
     if not os.path.isdir(_player_root):
         return ""
@@ -98,7 +99,11 @@ def _prepare_cooked_player_content() -> str:
             f"found {len(data_roots)}"
         )
     data_root = data_roots[0]
-    from _InfernuxWebHost import extract_package, read_entry
+    from _InfernuxWebHost import read_entry
+    import _Infernux as native_module
+
+    project_root = os.path.join(data_root, "Content")
+    registry = native_module._vfs_global_registry()
 
     catalog = json.loads(
         bytes(read_entry(
@@ -108,8 +113,9 @@ def _prepare_cooked_player_content() -> str:
     )
 
     packages = _validate_runtime_asset_catalog(catalog)
-    extracted_packages: set[str] = set()
-    extracted_entries = 0
+    mounted_packages: set[str] = set()
+    mounted_entries = 0
+    content_manifest = None
     for package_record in packages:
         if not isinstance(package_record, dict):
             raise RuntimeError("Web Player runtime catalog package is invalid")
@@ -118,15 +124,29 @@ def _prepare_cooked_player_content() -> str:
         if not relative or normalized.startswith("../") or os.path.isabs(relative):
             raise RuntimeError("Web Player runtime package path is invalid")
         package = os.path.join(_player_root, *normalized.split("/"))
-        summary = extract_package(package, data_root)
+        summary = native_module._inxpack_read_manifest(package)
         if (
             not isinstance(summary, dict)
             or int(summary.get("archive_bytes", -1))
             != int(package_record.get("archive_bytes", -2))
         ):
             raise RuntimeError(f"Web Player package identity mismatch: {relative}")
-        extracted_packages.add(normalized.casefold())
-        extracted_entries += int(summary.get("entries", 0))
+        is_content = os.path.basename(normalized) == "Content.inxpkg"
+        registry.mount_inxpack(
+            project_root, package, 100, False,
+            "player-content" if is_content else "web-package:" + normalized,
+        )
+        if is_content:
+            if content_manifest is not None:
+                raise RuntimeError("Web Player declares more than one Content package")
+            content_manifest = dict(summary)
+            os.environ["_INFERNUX_PLAYER_CONTENT_ARCHIVE_SHA256"] = str(summary["archive_sha256"])
+            os.environ["_INFERNUX_PLAYER_CONTENT_ARCHIVE_BYTES"] = str(summary["archive_bytes"])
+        mounted_packages.add(normalized.casefold())
+        mounted_entries += int(summary.get("file_count", 0))
+
+    if content_manifest is None:
+        raise RuntimeError("Web Player runtime catalog does not declare Content.inxpkg")
 
     scripts = 0
     scenes = 0
@@ -136,7 +156,7 @@ def _prepare_cooked_player_content() -> str:
             continue
         package = os.path.join(_player_root, artifact["package"])
         package_key = os.path.normpath(str(artifact["package"])).replace("\\", "/").casefold()
-        if package_key not in extracted_packages:
+        if package_key not in mounted_packages:
             raise RuntimeError(
                 f"Web Player artifact references an undeclared package: {artifact['package']}"
             )
@@ -161,26 +181,41 @@ def _prepare_cooked_player_content() -> str:
     print(
         "INFERNUX_WEB_CONTENT_INDEX_READY "
         f"artifacts={len(catalog.get('artifacts', ()))} scripts={scripts} scenes={scenes} "
-        f"extracted={extracted_entries}"
+        f"mounted={mounted_entries} extracted=0"
     )
-    return data_root
+    _runtime_package_root = data_root
+    _runtime_content_manifest = content_manifest
+    os.environ["_INFERNUX_PLAYER_VFS_PROJECT_ROOT"] = project_root
+    return project_root
 
 
 _runtime_data_root = _prepare_cooked_player_content()
+
+
+def _stage_web_project_modules() -> None:
+    """Import the shared module staging helper after the Web API is installed."""
+    if _runtime_content_manifest is None:
+        raise RuntimeError("Web Player content mount is unavailable")
+    from pathlib import Path
+    from infernux.engine.platform_player_bootstrap import _stage_project_modules
+
+    _stage_project_modules(Path(_runtime_data_root), _runtime_content_manifest)
 
 
 def infernux_web_configure_physics() -> bool:
     """Apply project physics settings before the native world is created."""
 
     if not _runtime_data_root:
-        raise RuntimeError("Web Player has no extracted runtime data root")
+        raise RuntimeError("Web Player has no mounted runtime data root")
     import _Infernux as native_module
 
     _install_platform_runtime_api(native_module)
+    _stage_web_project_modules()
     from infernux.physics import settings as physics_settings
+    from infernux.engine.platform_player_bootstrap import project_file_exists
 
     physics_path = physics_settings.settings_path(_runtime_data_root)
-    authored = os.path.isfile(physics_path)
+    authored = project_file_exists(physics_path)
     configuration = physics_settings.load(_runtime_data_root)
     if not authored:
         # Desktop defaults reserve for very large simulations. A project that
@@ -214,64 +249,10 @@ def infernux_web_configure_physics() -> bool:
     return True
 
 
-def _register_web_shaders() -> None:
-    """Load the deterministic WGSL catalog produced by the Web cook."""
-
-    shader_root = os.path.join(_player_root, "web-shaders")
-    catalog_path = os.path.join(shader_root, "catalog.json")
-    if not os.path.isfile(catalog_path):
-        raise RuntimeError("Web Player shader catalog is missing")
-    with open(catalog_path, encoding="utf-8") as stream:
-        catalog = json.load(stream)
-    if (
-        not isinstance(catalog, dict)
-        or set(catalog) != {"$schema", "shaders"}
-        or catalog.get("$schema") != "infernux.web_shader_catalog"
-        or not isinstance(catalog.get("shaders"), list)
-        or not catalog["shaders"]
-    ):
-        raise RuntimeError("Web Player shader catalog is invalid")
-
-    from _InfernuxWebHost import register_shader
-
-    identities: set[tuple[str, str]] = set()
-    for entry in catalog["shaders"]:
-        if not isinstance(entry, dict) or set(entry) != {"name", "stage", "path"}:
-            raise RuntimeError("Web Player shader catalog entry is invalid")
-        name = str(entry.get("name", ""))
-        stage = str(entry.get("stage", ""))
-        relative = str(entry.get("path", ""))
-        identity = (name, stage)
-        normalized = os.path.normpath(relative).replace("\\", "/")
-        if (
-            not name
-            or stage not in {"vertex", "fragment", "compute"}
-            or identity in identities
-            or not relative
-            or normalized.startswith("../")
-            or os.path.isabs(relative)
-        ):
-            raise RuntimeError("Web Player shader catalog identity is invalid")
-        identities.add(identity)
-        shader_path = os.path.join(shader_root, *normalized.split("/"))
-        with open(shader_path, "rb") as stream:
-            payload = stream.read()
-        try:
-            source = payload.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise RuntimeError(
-                f"Web Player shader is not UTF-8 WGSL: {name} ({stage})"
-            ) from error
-        register_shader(name, stage, source)
-    print(f"INFERNUX_WEB_SHADER_CATALOG_READY shaders={len(identities)}")
-
-
-_register_web_shaders()
-
-
 def _read_json(path: str) -> dict[str, Any]:
-    with open(path, encoding="utf-8") as stream:
-        document = json.load(stream)
+    from infernux.engine.platform_player_bootstrap import read_project_json
+
+    document = read_project_json(path)
     if not isinstance(document, dict):
         raise RuntimeError(f"Web Player document must be an object: {path}")
     return document
@@ -381,6 +362,7 @@ def _install_platform_runtime_api(native_module: Any) -> None:
         "Component",
         "Space",
         "PrimitiveType",
+        "PhysicsBackend",
         "LineAlignment",
         "LineTextureMode",
         "LineGradientMode",
@@ -420,6 +402,8 @@ def _install_platform_runtime_api(native_module: Any) -> None:
         "WaitWhile": coroutine_module.WaitWhile,
         "batch_read": batch_module.batch_read,
         "batch_write": batch_module.batch_write,
+        "create_batch_handle": batch_module.create_batch_handle,
+        "create_component_batch_handle": batch_module.create_component_batch_handle,
         "Instantiate": instantiate_module.Instantiate,
         "Destroy": instantiate_module.Destroy,
         **core_exports,
@@ -466,50 +450,6 @@ def _install_platform_runtime_api(native_module: Any) -> None:
     _runtime_api_installed = True
 
 
-def _install_runtime_lifecycle_bridge(scene_manager: Any, scheduler: Any) -> None:
-    from infernux.engine.runtime_change_journal import RuntimeFrameBarrier
-    scheduler.bind_native_bridge(scene_manager)
-    scene_manager.set_runtime_lifecycle_callbacks(
-        scheduler.begin_native_frame,
-        lambda delta: scheduler.execute_native_phase("fixed_update", delta),
-        lambda delta: scheduler.execute_native_phase("update", delta),
-        lambda delta: scheduler.execute_native_phase("late_update", delta),
-        scheduler.execute_native_editor_update,
-        scheduler.end_native_frame,
-    )
-
-    def consume_runtime_barrier(native_barrier: Any) -> None:
-        barrier = RuntimeFrameBarrier.from_native(native_barrier)
-        changes = scheduler.consume_native_barrier(barrier)
-        if barrier == RuntimeFrameBarrier.TRANSFORM_TO_PHYSICS:
-            if changes is not None:
-                scheduler.execute_native_phase(
-                    "physics_pre_step", float(scene_manager.get_fixed_time_step())
-                )
-        elif barrier == RuntimeFrameBarrier.ANIMATION_EVALUATION:
-            if changes is not None:
-                scheduler.execute_native_phase(
-                    "animation_update", scene_manager.get_frame_delta_time()
-                )
-        elif barrier == RuntimeFrameBarrier.PHYSICS_TO_TRANSFORM:
-            if changes is not None:
-                scheduler.execute_native_phase(
-                    "physics_post_step", float(scene_manager.get_fixed_time_step())
-                )
-            from infernux.compute import _poll_transform_bindings
-
-            _poll_transform_bindings()
-        elif barrier == RuntimeFrameBarrier.RENDER_EXTRACTION and (
-            not scene_manager.is_playing() or scene_manager.is_paused()
-        ):
-            from infernux.compute import _poll_transform_bindings
-
-            _poll_transform_bindings()
-
-    scene_manager.set_runtime_frame_barrier_callback(consume_runtime_barrier)
-    scheduler.sync_native_work_availability()
-
-
 def _prepare_player_asset_contract() -> None:
     global _player_initial_scene_path, _player_runtime_manifest
     global _player_runtime_catalog, _player_build_manifest, _player_asset_database
@@ -518,9 +458,9 @@ def _prepare_player_asset_contract() -> None:
     if _player_runtime_catalog is not None:
         return
     if not _runtime_data_root:
-        raise RuntimeError("Web Player has no extracted runtime data root")
+        raise RuntimeError("Web Player has no mounted runtime data root")
     os.environ["_INFERNUX_PLAYER_MODE"] = "1"
-    os.environ["_INFERNUX_PLAYER_DATA_ROOT"] = _runtime_data_root
+    os.environ["_INFERNUX_PLAYER_DATA_ROOT"] = _runtime_package_root
     _persistent_root = "/infernux-player-data"
     os.makedirs(_persistent_root, exist_ok=True)
     os.environ["_INFERNUX_PLAYER_PERSISTENT_DATA_ROOT"] = _persistent_root
@@ -537,6 +477,7 @@ def _prepare_player_asset_contract() -> None:
     import _Infernux as native_module
 
     _install_platform_runtime_api(native_module)
+    _stage_web_project_modules()
     from _InfernuxWebHost import initialize_runtime_assets
     from infernux.engine.player_service_graph import (
         PlayerRuntimeAssetCatalog,
@@ -548,19 +489,19 @@ def _prepare_player_asset_contract() -> None:
 
     set_project_root(_runtime_data_root)
     manifest_document = _read_json(
-        os.path.join(_runtime_data_root, "Player.inxmanifest")
+        os.path.join(_runtime_package_root, "Player.inxmanifest")
     )
     from _InfernuxWebHost import read_entry
 
     catalog_document = json.loads(
         bytes(read_entry(
-            os.path.join(_runtime_data_root, "AssetCatalog.inxcat"),
+            os.path.join(_runtime_package_root, "AssetCatalog.inxcat"),
             "RuntimeAssetCatalog.json",
         )).decode("utf-8")
     )
     build_manifest_document = json.loads(
         bytes(read_entry(
-            os.path.join(_runtime_data_root, "AssetCatalog.inxcat"),
+            os.path.join(_runtime_package_root, "AssetCatalog.inxcat"),
             "BuildManifest.json",
         )).decode("utf-8")
     )
@@ -627,22 +568,27 @@ def _prepare_player_asset_contract() -> None:
 
 
 def _prepare_player_runtime() -> None:
-    global _player_session, _player_scene_manager, _player_plugin_manager
+    global _player_session, _player_host, _player_scene_manager, _player_plugin_manager
 
     if _player_session is not None:
         return
     _prepare_player_asset_contract()
-    from infernux.engine.player_runtime import PlayerRuntimeSession
+    from infernux.engine.platform_player_host import PlatformPlayerHost
     from infernux.lib import SceneManager
     from infernux.plugins import PluginManager
-    from infernux.resources import engine_font_path
+    from infernux.resources import engine_font_cjk_path, engine_font_path
     import _InfernuxWebHost as host
+    from infernux.engine.build_settings import load_build_settings, normalize_build_settings
 
     # Install the bundled face before scene loading or user lifecycle hooks can
     # create retained text geometry. The browser has no desktop GUI bootstrap.
-    host.screen_ui_set_default_font(engine_font_path)
+    host.screen_ui_set_default_font(engine_font_path, engine_font_cjk_path)
 
-    session = PlayerRuntimeSession(asset_database=_player_asset_database)
+    _player_host = PlatformPlayerHost(
+        asset_database=_player_asset_database, frame_work=host.frame_work(),
+        compute_host=host.acquire_compute_host(), process_input=_process_screen_ui_events, native_services=host,
+        initial_world_count=normalize_build_settings(load_build_settings(_runtime_data_root))["player_initial_world_count"])
+    session = _player_host.get_player_runtime()
     from infernux.application import Application
     from infernux.core.assets import AssetManager
 
@@ -650,54 +596,30 @@ def _prepare_player_runtime() -> None:
     # query assets. AssetManager receives only the runtime database installed
     # from RuntimeAssetRecords; managed paths are resolved by the frozen
     # catalog configured immediately below, never by source filesystem scans.
-    Application._bind_engine(session, "player")
-    AssetManager.initialize(session)
+    Application._bind_engine(_player_host, "player")
+    AssetManager.initialize(_player_host)
     session.configure_runtime_contract(
         _player_runtime_manifest, _player_runtime_catalog
     )
+    session.configure_startup_warmup(_runtime_data_root)
     _player_plugin_manager = PluginManager.startup(
         _runtime_data_root,
         runtime=True,
     )
     scene_manager = SceneManager.instance()
-    _install_runtime_lifecycle_bridge(scene_manager, session.execution_scheduler)
     scene_guid = _player_initial_scene_name
     print(f"INFERNUX_WEB_SCENE_LOADING scene={scene_guid}")
     # Keep the build-authored GUID authoritative across the runtime scene
     # boundary.  The cooked path retained above is only for host-owned JSON
     # inspection (for example the RenderStack bootstrap); PlayerSceneService
     # resolves this GUID exactly once through RuntimeAssetCatalog.
-    if not session.load_scene(scene_guid):
+    if not session.queue_initial_scene(scene_guid):
         raise RuntimeError(
             "Web Player could not load its initial scene: "
             f"{session.last_scene_error or scene_guid}"
         )
-    active_scene = scene_manager.get_active_scene()
-    if active_scene is None:
-        raise RuntimeError("Web Player scene transaction published no active scene")
-    # Web Player is source-less at runtime, but its cooked content still owns
-    # the exact Library/RuntimeTypeRegistry closure.  Run the same persistent
-    # project declaration warmup used by desktop and Android before the first
-    # visible frame so CPU JIT and GPU declaration caches are established on
-    # every target, including Web.
-    from infernux.engine.startup_warmup import run_project_script_warmups
-
-    warmup_started = time.perf_counter()
-    warmup_hooks = run_project_script_warmups(
-        project_path=_runtime_data_root,
-        scope="player-startup",
-    )
-    print(
-        "INFERNUX_WEB_STARTUP_WARMUP_READY "
-        f"hooks={warmup_hooks} elapsed_ms={(time.perf_counter() - warmup_started) * 1000.0:.1f}"
-    )
     _player_session = session
     _player_scene_manager = scene_manager
-    print(
-        "INFERNUX_WEB_SCENE_READY "
-        f"assets={_player_asset_count} types={_player_type_count} "
-        f"objects={len(active_scene.get_all_objects())} scene={scene_guid}"
-    )
 
 
 class _WebSplashPlayer:
@@ -711,6 +633,7 @@ class _WebSplashPlayer:
         self._items = [self._validate_item(item) for item in items]
         self._index = 0
         self._elapsed = 0.0
+        self._holding_image = False
         self._texture_id = 0
         self._width = 0
         self._height = 0
@@ -743,7 +666,9 @@ class _WebSplashPlayer:
         if not relative or normalized.startswith("../") or os.path.isabs(relative):
             raise RuntimeError("Web Player splash path is invalid")
         path = os.path.abspath(os.path.join(self._data_root, *normalized.split("/")))
-        if os.path.commonpath((self._data_root, path)) != self._data_root or not os.path.isfile(path):
+        from infernux.engine.platform_player_bootstrap import project_file_exists
+
+        if os.path.commonpath((self._data_root, path)) != self._data_root or not project_file_exists(path):
             raise RuntimeError(f"Web Player splash asset is missing: {relative}")
         duration = float(source["duration"])
         fade_in = float(source["fade_in"])
@@ -776,8 +701,9 @@ class _WebSplashPlayer:
 
     def _load_item(self) -> None:
         item = self._items[self._index]
-        with open(item["path"], "rb") as stream:
-            payload = stream.read()
+        from infernux.engine.platform_player_bootstrap import read_project_bytes
+
+        payload = read_project_bytes(item["path"])
         if item["type"] == "image":
             self._upload_image(payload)
         else:
@@ -848,13 +774,20 @@ class _WebSplashPlayer:
         self._video_frame = -1
         self._loaded = False
 
-    def update(self, delta_time: float, view_width: int, view_height: int) -> bool:
+    @property
+    def allows_activation(self) -> bool:
+        return self.is_finished or self._holding_image
+
+    def update(self, delta_time: float, view_width: int, view_height: int, game_ready: bool) -> bool:
         if self.is_finished:
             return False
         if not self._loaded:
             self._load_item()
         item = self._items[self._index]
         duration = self._duration(item)
+        last_image = item["type"] == "image" and self._index + 1 == len(self._items)
+        if last_image and game_ready:
+            return False
         if item["type"] == "video":
             frame_index = min(
                 int(self._elapsed * self._video_fps), len(self._video_frames) - 1
@@ -864,7 +797,8 @@ class _WebSplashPlayer:
                 self._video_frame = frame_index
 
         alpha = self._alpha(
-            self._elapsed, duration, float(item["fade_in"]), float(item["fade_out"])
+            min(self._elapsed, duration), duration, float(item["fade_in"]),
+            0.0 if last_image else float(item["fade_out"]),
         )
         x, y, width, height = self._layout_rect(
             item["layout"], view_width, view_height, self._width, self._height
@@ -895,6 +829,9 @@ class _WebSplashPlayer:
         )
         self._elapsed += max(0.0, float(delta_time))
         if self._elapsed >= duration:
+            if last_image:
+                self._holding_image = True
+                return True
             self._release_item()
             self._index += 1
             self._elapsed = 0.0
@@ -908,14 +845,14 @@ class _WebSplashPlayer:
 
 
 def _activate_web_player_session() -> None:
-    global _player_activated
-
-    if _player_activated:
-        return
-    if _player_session is None or not _player_session.activate():
+    scene = _player_scene_manager.get_active_scene()
+    print(
+        "INFERNUX_WEB_SCENE_READY "
+        f"assets={_player_asset_count} types={_player_type_count} "
+        f"objects={len(scene.get_all_objects())} scene={_player_initial_scene_name}"
+    )
+    if not _player_session.activate():
         raise RuntimeError("Web Player runtime session could not be activated")
-    _player_activated = True
-    print("INFERNUX_WEB_RUNTIME_ACTIVE")
 
 
 def _create_web_splash() -> _WebSplashPlayer | None:
@@ -941,6 +878,12 @@ def infernux_web_ready(details: dict[str, Any]) -> None:
     )
     if _player_session is None:
         _prepare_player_runtime()
+    gpu_physics = _player_build_manifest.get("gpu_physics", {})
+    if gpu_physics.get("required"):
+        from infernux.lib import Physics
+
+        archive = os.path.join(_runtime_data_root, "Library", "ShaderPrograms", "InxPhyGpu.bin")
+        Physics._prepare_startup_gpu_programs(archive)
     _screen_width = max(1, int(details.get("width", 1)))
     _screen_height = max(1, int(details.get("height", 1)))
     _screen_ui_renderer = _WebScreenUIRenderer()
@@ -954,285 +897,19 @@ def infernux_web_ready(details: dict[str, Any]) -> None:
     _screen_ui_event_processor = UIEventProcessor()
     _mouse_event_dispatcher = MouseEventDispatcher()
     _web_splash = _create_web_splash()
-    if _web_splash is None:
-        _activate_web_player_session()
-    else:
+    if _web_splash is not None:
         print(f"INFERNUX_WEB_SPLASH_READY items={len(_web_splash._items)}")
     print("INFERNUX_WEB_AUDIO_USER_ACTIVATION_PENDING")
     return None
 
 
-def _default_web_render_settings() -> dict[str, Any]:
-    return {
-        "msaa_samples": 4,
-        "bloom_enabled": False,
-        "bloom_threshold": 1.0,
-        "bloom_intensity": 0.8,
-        "bloom_scatter": 0.7,
-        "bloom_clamp": 65472.0,
-        "bloom_tint": [1.0, 1.0, 1.0],
-        "bloom_iterations": 5,
-        "tonemapping_mode": 0,
-        "tonemapping_exposure": 1.0,
-    }
+def infernux_web_create_render_pipeline():
+    """Use the same authored pipeline callback as the desktop Player."""
+    from infernux.engine.runtime_screen_ui_pipeline import RuntimeScreenUIRenderPipeline
+    from infernux.renderstack._native_pipeline import NativeRenderPipeline
+    from infernux.renderstack.render_stack_pipeline import RenderStackPipeline
 
-
-def _apply_web_render_effect(settings, feature_type, parameters) -> None:
-    if feature_type == "infernux.post.bloom":
-        settings["bloom_enabled"] = True
-        settings["bloom_threshold"] = float(parameters.get("threshold", 1.0))
-        settings["bloom_intensity"] = float(parameters.get("intensity", 0.8))
-        settings["bloom_scatter"] = float(parameters.get("scatter", 0.7))
-        settings["bloom_clamp"] = float(parameters.get("clamp", 65472.0))
-        settings["bloom_iterations"] = int(parameters.get("max_iterations", 5))
-        tint = parameters.get("tint", [1.0, 1.0, 1.0, 1.0])
-        if not isinstance(tint, (list, tuple)) or len(tint) < 3:
-            raise RuntimeError("Web Player Bloom tint must contain at least three values")
-        settings["bloom_tint"] = [float(tint[0]), float(tint[1]), float(tint[2])]
-    elif feature_type == "infernux.post.tonemapping":
-        settings["tonemapping_mode"] = int(parameters.get("mode", 2))
-        settings["tonemapping_exposure"] = float(parameters.get("exposure", 1.0))
-    else:
-        raise RuntimeError(f"Web Player does not implement render effect {feature_type!r}")
-
-
-def infernux_web_render_settings() -> dict[str, Any]:
-    """Return the active RenderStack subset implemented by the Web host."""
-
-    _prepare_player_asset_contract()
-    settings = _default_web_render_settings()
-    stack = _web_render_stack_document()
-    if stack is None:
-        print(
-            "INFERNUX_WEB_RENDER_STACK_READY "
-            "source=default-forward "
-            f"msaa={settings['msaa_samples']} bloom=0 "
-            f"iterations={settings['bloom_iterations']} tonemapping=0"
-        )
-        return settings
-    pipeline_name = str(stack.get("pipeline_class_name", ""))
-    if pipeline_name != "Default Forward":
-        raise RuntimeError(
-            "Web Player currently requires the Default Forward RenderStack pipeline; "
-            f"received {pipeline_name!r}"
-        )
-    pipeline_parameters = stack.get("pipeline_params_json")
-    if not isinstance(pipeline_parameters, str):
-        raise RuntimeError("Web Player RenderStack pipeline_params_json must be a JSON string")
-    parameter_document = json.loads(pipeline_parameters)
-    default_parameters = parameter_document.get("__default__")
-    if not isinstance(default_parameters, dict):
-        raise RuntimeError("Web Player RenderStack parameters are missing the __default__ object")
-    from infernux.components.fields import get_serialized_fields
-    from infernux.components.value_codec import VALUE_CODECS
-    from infernux.renderstack.forward_parameters import DefaultForwardParameters
-
-    msaa_field = get_serialized_fields(DefaultForwardParameters)["msaa_samples"]
-    samples = int(VALUE_CODECS.decode(default_parameters["msaa_samples"], msaa_field, "RenderStack.msaa_samples"))
-    if samples not in (1, 4):
-        raise RuntimeError(
-            "WebGPU supports RenderStack MSAA OFF or X4; "
-            f"received {samples!r}"
-        )
-    settings["msaa_samples"] = samples
-    for slot in stack.get("effect_slots") or ():
-        fields = slot.get("fields") if isinstance(slot, dict) else None
-        if not isinstance(fields, dict) or not fields.get("enabled", False):
-            continue
-        if fields.get("stage_id") != "final":
-            raise RuntimeError("Web Player implements only the final EffectStage")
-        reference = fields.get("effect")
-        if not isinstance(reference, dict):
-            raise RuntimeError("Web Player enabled RenderStack slot has no effect reference")
-        for feature_type, parameters in _iter_web_render_effects(reference):
-            _apply_web_render_effect(settings, feature_type, parameters)
-    print(
-        "INFERNUX_WEB_RENDER_STACK_READY "
-        "source=authored "
-        f"msaa={settings['msaa_samples']} "
-        f"bloom={int(bool(settings['bloom_enabled']))} "
-        f"iterations={settings['bloom_iterations']} "
-        f"tonemapping={settings['tonemapping_mode']}"
-    )
-    return settings
-
-
-class _WebRenderSettingsState:
-    """Track the live stack using slot identities and resource revisions.
-
-    The unchanged frame reads no files and copies no parameter documents.
-    Strong dependencies keep shared assets alive until the stack changes.
-    """
-
-    def __init__(self):
-        self._signature = None
-        self._dependencies = []
-        self._settings = None
-
-    @staticmethod
-    def _token(resource):
-        from infernux.renderstack.render_effect import EditableRenderEffectGroup, RenderEffect
-
-        if isinstance(resource, RenderEffect):
-            return resource.revision
-        if isinstance(resource, EditableRenderEffectGroup):
-            return resource.to_asset()
-        raise TypeError(f"Web Player expected a RenderEffect or group, received {type(resource).__name__}")
-
-    def _effects(self, resource, dependencies, overrides=None, trail=frozenset()):
-        from infernux.core.assets import AssetManager
-        from infernux.renderstack.render_effect import RenderEffect
-
-        if resource is None:
-            raise RuntimeError("Web Player could not resolve an enabled render effect")
-        identity = id(resource)
-        if identity in trail:
-            raise RuntimeError("Web Player render effect group cycle")
-        dependencies.append((resource, self._token(resource)))
-        if isinstance(resource, RenderEffect):
-            parameters = dict(resource.to_asset().parameters)
-            parameters.update(overrides or {})
-            yield resource.feature_type, parameters
-            return
-        for entry in resource.entries:
-            if entry.enabled:
-                child = AssetManager.load_by_guid(entry.asset.guid, asset_type=RenderEffect)
-                yield from self._effects(child, dependencies, entry.overrides, trail | {identity})
-
-    def update(self, stack):
-        slots = tuple(stack.effect_slots) if stack is not None else ()
-        samples = int(stack.pipeline.msaa_samples) if stack is not None else 4
-        if samples not in (1, 4):
-            raise RuntimeError(f"WebGPU supports RenderStack MSAA OFF or X4; received {samples!r}")
-        signature = (stack, samples, tuple(
-            (slot.stage_id, bool(slot.enabled), id(slot.effect_ref),
-             slot.effect_ref.guid if slot.effect_ref is not None else "", slot.effect_ref)
-            for slot in slots
-        ))
-        if signature == self._signature and all(
-            token == self._token(resource) for resource, token in self._dependencies
-        ):
-            return None
-        settings = _default_web_render_settings()
-        settings["msaa_samples"] = samples
-        dependencies = []
-        for slot in slots:
-            if not slot.enabled:
-                continue
-            if slot.stage_id != "final":
-                raise RuntimeError("Web Player implements only the final EffectStage")
-            for feature_type, parameters in self._effects(slot.effect, dependencies):
-                _apply_web_render_effect(settings, feature_type, parameters)
-        self._signature = signature
-        self._dependencies = dependencies
-        if settings == self._settings:
-            return None
-        self._settings = settings
-        return settings
-
-
-def infernux_web_render_settings_update() -> dict[str, Any] | None:
-    """Called after scene lifecycle dispatch, before any GPU frame encoding."""
-    global _web_render_settings_state
-    if _player_scene_manager is None:
-        return None
-    from infernux.renderstack.render_stack import RenderStack
-
-    if _web_render_settings_state is None:
-        _web_render_settings_state = _WebRenderSettingsState()
-    scene = _player_scene_manager.get_active_scene()
-    stack = RenderStack.instance(scene) if scene is not None else None
-    return _web_render_settings_state.update(stack)
-
-
-def _web_render_stack_document() -> dict[str, Any] | None:
-    """Read the initial scene's serialized RenderStack configuration."""
-
-    if not _player_initial_scene_path:
-        return None
-    scene_document = _read_json(_player_initial_scene_path)
-    pending = list(scene_document.get("objects") or scene_document.get("game_objects") or ())
-    while pending:
-        game_object = pending.pop()
-        if not isinstance(game_object, dict):
-            continue
-        pending.extend(game_object.get("children") or ())
-        for component in game_object.get("components") or ():
-            if not isinstance(component, dict):
-                continue
-            type_id = str(component.get("type_id", ""))
-            if type_id.rsplit(":", 1)[-1] == "RenderStack":
-                data = component.get("data")
-                return data if isinstance(data, dict) else None
-    return None
-
-
-def _iter_web_render_effects(
-    reference: Any,
-    overrides: dict[str, Any] | None = None,
-    trail: frozenset[str] = frozenset(),
-):
-    """Expand packaged effect groups without importing editor render modules."""
-
-    guid = str(
-        reference.get("guid", "")
-        if isinstance(reference, dict)
-        else getattr(reference, "guid", "")
-    )
-    path_hint = str(
-        reference.get("path_hint", "")
-        if isinstance(reference, dict)
-        else getattr(reference, "path_hint", "")
-    )
-    path = _web_render_effect_path(guid, path_hint)
-    identity = guid.casefold()
-    if identity in trail:
-        raise RuntimeError(f"Web Player render effect group cycle: {guid}")
-    from infernux.core.asset_document import read_asset_document
-
-    document = read_asset_document(path)
-    if not isinstance(document, dict):
-        raise RuntimeError(f"Web Player render effect is not an object: {path}")
-    schema = document.get("$schema")
-    if schema == "infernux.render_effect":
-        parameters = dict(document.get("parameters") or {})
-        parameters.update(overrides or {})
-        yield str(document.get("feature_type", "")), parameters
-        return
-    if schema != "infernux.render_effect_group":
-        raise RuntimeError(f"Web Player render effect has an unsupported schema: {path}")
-    next_trail = trail | {identity}
-    for entry in document.get("entries") or ():
-        if not isinstance(entry, dict) or not entry.get("enabled", True):
-            continue
-        child = entry.get("asset")
-        if not isinstance(child, dict):
-            continue
-        child_overrides = dict(entry.get("overrides") or {})
-        yield from _iter_web_render_effects(child, child_overrides, next_trail)
-
-
-def _web_render_effect_path(guid: str, path_hint: str) -> str:
-    """Resolve a packaged render-effect reference through its GUID."""
-
-    from infernux.lib import AssetRegistry
-
-    if not guid:
-        raise RuntimeError(
-            f"Web Player render effect has no GUID: path_hint={path_hint!r}"
-        )
-    database = AssetRegistry.instance().get_asset_database()
-    if database is None:
-        raise RuntimeError("Web Player asset database is unavailable while resolving RenderStack")
-    path = str(database.get_path_from_guid(guid) or "")
-    if path and not os.path.isabs(path):
-        path = os.path.join(_runtime_data_root, path)
-    if path and os.path.isfile(path):
-        return os.path.abspath(path)
-    raise RuntimeError(
-        "Web Player could not resolve render effect "
-        f"guid={guid!r} path_hint={path_hint!r}"
-    )
+    return RuntimeScreenUIRenderPipeline(_WebRuntimeUISubmission(), NativeRenderPipeline(RenderStackPipeline()))
 
 
 def infernux_web_activate(audio_ready: bool) -> bool:
@@ -1241,7 +918,7 @@ def infernux_web_activate(audio_ready: bool) -> bool:
     global _pending_audio_activation
     if not audio_ready:
         raise RuntimeError("Web Player audio did not unlock from the user gesture")
-    if _player_session is None:
+    if _player_session is None or not _player_session.is_playing:
         _pending_audio_activation = True
         print("INFERNUX_WEB_AUDIO_USER_ACTIVATION_QUEUED")
         return True
@@ -1340,15 +1017,6 @@ class _WebScreenUIRenderer:
     def begin_frame(self, width: int, height: int) -> None:
         self._host.screen_ui_begin_frame(width, height)
 
-    def begin_frame_cached(
-        self, width: int, height: int, content_revision: int
-    ) -> bool:
-        return bool(
-            self._host.screen_ui_begin_frame_cached(
-                width, height, content_revision & ((1 << 64) - 1)
-            )
-        )
-
     def add_filled_rect(
         self, ui_list: int, min_x: float, min_y: float, max_x: float, max_y: float,
         r: float = 1.0, g: float = 1.0, b: float = 1.0, a: float = 1.0, rounding: float = 0.0,
@@ -1418,124 +1086,132 @@ class _WebScreenUITextureCache:
         self._host = host
         self._textures: dict[str, int] = {}
         self._pending: set[str] = set()
-        self._failed: set[str] = set()
-        self.generation = 0
+        self._checked: set[str] = set()
 
     @property
     def has_pending(self) -> bool:
         return bool(self._pending)
 
+    @property
+    def guids(self) -> tuple[str, ...]:
+        return tuple(self._textures)
+
     def get(self, source: Any) -> int:
         guid = str(getattr(source, "guid", source) or "").strip()
-        if not guid or guid in self._failed:
+        if not guid:
             return 0
-        ready = self._textures.get(guid)
-        if ready:
-            return ready
-        return self._update(guid)
+        if guid not in self._checked:
+            self._checked.add(guid)
+            resolved = int(self._host.screen_ui_resolve_texture(guid))
+            if resolved == 0:
+                self._pending.add(guid)
+            self._textures[guid] = max(0, resolved)
+        return self._textures[guid]
 
-    def _update(self, guid: str) -> int:
-        resolved = int(self._host.screen_ui_resolve_texture(guid))
-        if resolved > 0:
-            if self._textures.get(guid) != resolved:
-                self.generation += 1
-            self._textures[guid] = resolved
-            self._pending.discard(guid)
-            self._failed.discard(guid)
-            return resolved
-        if self._textures.pop(guid, None) is not None:
-            self.generation += 1
-        if resolved < 0:
-            self._failed.add(guid)
-            self._pending.discard(guid)
-        else:
-            self._pending.add(guid)
-            self._failed.discard(guid)
-        return 0
-
-    def poll(self) -> None:
-        for guid in (*self._textures, *self._pending, *self._failed):
-            self._update(guid)
+    def begin_capture(self) -> None:
+        self._textures.clear()
+        self._checked.clear()
+        self._pending.clear()
 
 
-def _submit_screen_ui() -> None:
-    if (
-        _player_scene_manager is None
-        or _screen_ui_renderer is None
-        or _screen_ui_texture_cache is None
-    ):
-        return
+class _WebUICommands:
+    def __init__(self):
+        from infernux.ui.ui_render_dispatch import _UICommandDependencies
 
-    from infernux.engine.runtime_screen_ui import (
-        RuntimeScreenUISubmission, _collect_world_ui_elements,
-    )
-    from infernux.engine.ui.runtime_canvas_snapshot import (
-        collect_sorted_runtime_canvas_snapshot,
-    )
-    from infernux.ui.enums import RenderMode
-    from infernux.ui.ui_render_dispatch import runtime_ui_revision
-    from infernux.ui.ui_canvas_utils import runtime_ui_scenes
+        self.dependencies = _UICommandDependencies()
+        self.signature = None
+        self.commands = None
+        self.textures = ()
 
-    scene = _player_scene_manager.get_active_scene()
-    scenes = runtime_ui_scenes(_player_scene_manager)
-    canvases = tuple(collect_sorted_runtime_canvas_snapshot(*scenes))
-    world_elements = _collect_world_ui_elements(*scenes)
-    global _screen_ui_snapshot_diagnostic
-    snapshot_diagnostic = (
-        id(scene), int(getattr(scene, "world_id", 0)),
-        int(getattr(scene, "structure_version", 0)),
-        len(world_elements),
-        sum(
-            1 for element in world_elements
-            if element.enabled
-            and element.game_object is not None
-            and element.game_object.active_in_hierarchy
-        ),
-        len(canvases),
-    )
-    if snapshot_diagnostic != _screen_ui_snapshot_diagnostic:
-        print(
-            "INFERNUX_WEB_UI_SNAPSHOT "
-            f"world={len(world_elements)} eligible={snapshot_diagnostic[3]} "
-            f"canvases={len(canvases)} "
-            f"scene={getattr(scene, 'name', '')!r}"
-        )
-        _screen_ui_snapshot_diagnostic = snapshot_diagnostic
-    RuntimeScreenUISubmission.prepare_text_layouts(
-        world_elements, canvases, _screen_ui_renderer,
-        _screen_width, _screen_height,
-    )
-    _screen_ui_texture_cache.poll()
-    revision = runtime_ui_revision(
-        scene,
-        canvases,
-        _screen_width,
-        _screen_height,
-        _screen_ui_texture_cache.generation,
-        world_elements,
-        None, scenes,
-    )
-    if not _screen_ui_texture_cache.has_pending and _screen_ui_renderer.begin_frame_cached(
-        _screen_width, _screen_height, revision
-    ):
-        return
-    if _screen_ui_texture_cache.has_pending:
-        _screen_ui_renderer.begin_frame(_screen_width, _screen_height)
-    for element in world_elements:
-        RuntimeScreenUISubmission._submit_world_element(
-            element, _screen_ui_renderer, _screen_ui_texture_cache.get,
-            _WebScreenUIList,
-        )
-    for canvas in canvases:
-        RuntimeScreenUISubmission._submit_canvas(
-            canvas,
-            _screen_ui_renderer,
-            _screen_ui_texture_cache.get,
-            _screen_width,
-            _screen_height,
-            _WebScreenUIList,
-            RenderMode,
-        )
+
+class _WebRuntimeUISubmission:
+    """Collect the Web draw commands inside the shared World/view callback."""
+
+    def __init__(self):
+        from infernux.ui.ui_command_packets import UIFrameViewCache
+
+        self._views = UIFrameViewCache(_WebUICommands)
+        self._submitted = None
+
+    def retire_world(self, world):
+        self._views.retire_world(world)
+
+    def collect_presentation_pose_objects(self):
+        from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
+
+        return RuntimeScreenUISubmission.collect_presentation_pose_objects()
+
+    def submit(self, *, world_id, target_size, camera_size, world_only=False, include_world=True,
+               capture_key=None, completed_view=None, **_capture):
+        from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission, _collect_world_ui_elements
+        from infernux.ui.ui_canvas_utils import collect_sorted_runtime_canvases
+        from infernux.ui.enums import RenderMode
+        from infernux.ui.ui_canvas_utils import runtime_ui_scenes
+        from infernux.ui.ui_render_dispatch import _can_retain_runtime_commands, _runtime_ui_signature
+
+        if int(_player_scene_manager._current_runtime_world_id) != int(world_id):
+            raise RuntimeError("UI capture is outside its owning World execution scope")
+        scenes = runtime_ui_scenes(_player_scene_manager)
+        worlds = _collect_world_ui_elements(*scenes) if include_world else ()
+        canvases = () if world_only else collect_sorted_runtime_canvases(*scenes)
+        renderer = _screen_ui_renderer
+        texture_cache = _screen_ui_texture_cache
+        texture_cache.begin_capture()
+        entry = None
+        if capture_key is not None:
+            world, epoch, frame, _, camera = capture_key
+            entry = self._views.get(world, epoch, frame, camera)
+        elif completed_view is not None:
+            view = completed_view
+            entry = self._views.get(world_id, view.simulation_epoch, view.world_frame, view.camera_id)
+        self._submitted = None
+        if entry is not None:
+            for guid in entry.textures:
+                texture_cache.get(guid)
+
+        def signature():
+            return camera_size, _runtime_ui_signature(
+                None, canvases, *target_size, renderer._host.screen_ui_texture_revision(), worlds,
+                None, scenes, entry.dependencies,
+            )
+
+        if entry is not None and entry.commands is not None and entry.signature == signature():
+            self._submitted = entry
+            return
+
+        # Only the textures selected by the new recording can delay its publication.
+        texture_cache.begin_capture()
+        RuntimeScreenUISubmission.prepare_text_layouts(worlds, (), renderer, *target_size)
+        for canvas in canvases:
+            extent = RuntimeScreenUISubmission._canvas_size(canvas, target_size, camera_size)
+            RuntimeScreenUISubmission.prepare_text_layouts((), (canvas,), renderer, *extent)
+        renderer.begin_frame(*target_size)
+        for element in worlds:
+            RuntimeScreenUISubmission._submit_world_element(element, renderer, texture_cache.get, _WebScreenUIList)
+        for canvas in canvases:
+            extent = RuntimeScreenUISubmission._canvas_size(canvas, target_size, camera_size)
+            RuntimeScreenUISubmission._submit_canvas(
+                canvas, renderer, texture_cache.get, *extent, _WebScreenUIList, RenderMode,
+            )
+        if entry is not None:
+            entry.commands = None
+            entry.textures = ()
+            entry.signature = signature()
+            if all(_can_retain_runtime_commands(element) for element in entry.dependencies.elements):
+                entry.textures = texture_cache.guids
+                self._submitted = entry
+
+    def capture_completed(self, context) -> bool:
+        if context._has_screen_ui_snapshot:
+            return True
+        entry, self._submitted = self._submitted, None
+        if _screen_ui_texture_cache.has_pending:
+            return False
+        retained = entry.commands if entry is not None else None
+        commands = _screen_ui_renderer._host.screen_ui_capture_completed(context, retained)
+        if entry is not None:
+            entry.commands = commands
+        return commands is not None
 
 
 def _process_screen_ui_events(delta_time: float) -> None:
@@ -1567,23 +1243,21 @@ def _process_screen_ui_events(delta_time: float) -> None:
         _mouse_event_dispatcher.discard()
         _input_scene_token = scene_token
     surfaces = collect_runtime_ui_input_surfaces(*runtime_ui_scenes(_player_scene_manager))
+    pick_scene = _mouse_event_dispatcher.needs_scene_hit()
+    if not surfaces:
+        _screen_ui_event_processor.reset()
+        if not pick_scene:
+            _mouse_event_dispatcher.discard()
+            return
+
     camera = scene.effective_game_camera if scene is not None else None
     mouse_frame = Input.get_game_mouse_frame_state(0)
     mouse_x, mouse_y, scroll_x, scroll_y, held, down, up = mouse_frame
-    if not surfaces:
-        _screen_ui_event_processor.reset()
-        _mouse_event_dispatcher.process(
-            camera,
-            (mouse_x, mouse_y),
-            (float(_screen_width), float(_screen_height)),
-            button_state=(held, down, up),
-        )
-        return
-
-    mouse_positions, scene_hit = map_runtime_ui_pointer(
+    mapped = map_runtime_ui_pointer(
         surfaces, camera, mouse_x, mouse_y, _screen_width, _screen_height,
-        include_scene_hit=True,
+        include_scene_hit=pick_scene,
     )
+    mouse_positions, scene_hit = mapped if pick_scene else (mapped, None)
 
     pointers = _mouse_pointer_frames(
         mouse_positions,
@@ -1636,64 +1310,70 @@ def _process_screen_ui_events(delta_time: float) -> None:
     _screen_ui_event_processor.process_pointers(
         surfaces, pointers, max(0.0, min(float(delta_time), 0.25))
     )
-    _mouse_event_dispatcher.process(
-        camera,
-        (mouse_x, mouse_y),
-        (float(_screen_width), float(_screen_height)),
-        hit=scene_hit,
-        button_state=(held, down, up),
-    )
+    if pick_scene:
+        _mouse_event_dispatcher.process(
+            camera,
+            (mouse_x, mouse_y),
+            (float(_screen_width), float(_screen_height)),
+            hit=scene_hit,
+            button_state=(held, down, up),
+        )
+    else:
+        _mouse_event_dispatcher.discard()
 
 
 def _complete_pending_audio_activation() -> None:
     """Finish a browser gesture that arrived before scene/session readiness."""
 
     global _pending_audio_activation
-    if not _pending_audio_activation or _player_session is None:
+    if not _pending_audio_activation or _player_session is None or not _player_session.is_playing:
         return
-    # A splash keeps the player session intentionally inactive. The normal
-    # splash-completion path activates it before retrying this handoff.
-    if _web_splash is not None:
-        return
-    if not _player_activated:
-        _activate_web_player_session()
     _pending_audio_activation = False
     print("INFERNUX_WEB_AUDIO_USER_ACTIVATED_DEFERRED")
 
 
-def infernux_web_tick(delta_time: float) -> bool:
-    """Advance the Python side once per browser animation frame."""
+def infernux_web_tick(delta_time: float, game_ready: bool) -> bool | None:
+    """Service the Python Player on the engine clock."""
 
-    global _frame_count, _web_splash
+    global _frame_count, _web_splash, _web_activation_requested
     if _player_session is None:
         return False
-    if _web_splash is not None:
-        splash_active = _web_splash.update(
-            max(0.0, min(float(delta_time), 0.25)), _screen_width, _screen_height
-        )
-        if splash_active:
-            return True
+    if _player_host._runtime_is_closing():
+        from infernux.application import Application
+
+        exit_code = Application._requested_exit_code()
+        _player_host.shutdown(before_resource_release=(
+            _player_plugin_manager.shutdown if _player_plugin_manager is not None else None
+        ))
+        if _web_splash is not None:
+            _web_splash.close()
+            _web_splash = None
+        print(f"INFERNUX_WEB_PLAYER_STOPPED exit_code={exit_code}")
+        return None
+    _player_host.prepare_frame(float(delta_time))
+    if _web_splash is not None and not _web_splash.update(
+        max(0.0, min(float(delta_time), 0.25)), _screen_width, _screen_height, game_ready
+    ):
         _web_splash.close()
         _web_splash = None
         print("INFERNUX_WEB_SPLASH_COMPLETE")
+    if (not _web_activation_requested and _player_session.startup_ready
+            and (_web_splash is None or _web_splash.allows_activation)):
         _activate_web_player_session()
-        _complete_pending_audio_activation()
-        return False
+        _web_activation_requested = True
+    if not _player_session.is_playing:
+        return _web_splash is not None
     _complete_pending_audio_activation()
-    if not _player_activated:
-        return False
-    _player_session.tick(float(delta_time))
-    _process_screen_ui_events(delta_time)
     # UI listeners may replace scenes. Dispatch after hit-test traversal and
     # before collecting the next render submission, matching desktop ownership.
     from infernux.engine.runtime_event_queue import drain
 
     drain()
-    _submit_screen_ui()
     _frame_count += 1
     if _frame_count == 1:
-        print("INFERNUX_WEB_FIRST_FRAME_READY")
-    return False
+        print("INFERNUX_WEB_STARTUP_WARMUP_READY")
+        print("INFERNUX_WEB_RUNTIME_ACTIVE")
+    return _web_splash is not None
 
 
 print("INFERNUX_WEB_PYTHON_READY version=3.13 runtime_stage=scene-prepared")

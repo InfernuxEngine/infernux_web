@@ -422,7 +422,9 @@
           canvasNode.dataset.infernuxState = 'ready';
           focusGameplayCanvas();
           loaderNode.classList.add('hidden');
-          setTimeout(() => loaderNode.remove(), 200);
+          setTimeout(() => {
+            if (canvasNode.dataset.infernuxState === 'ready') loaderNode.remove();
+          }, 200);
         }
       },
       printErr(text) {
@@ -431,6 +433,7 @@
       },
       onAbort(reason) {
         canvasNode.dataset.infernuxState = 'aborted';
+        if (!loaderNode.isConnected) canvasNode.parentElement.append(loaderNode);
         loaderNode.classList.remove('hidden', 'indeterminate');
         const openedFromFile = window.location.protocol === 'file:';
         statusNode.textContent = openedFromFile

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -29,7 +30,7 @@ def main() -> None:
         else build_root / "publish/player"
     )
     subprocess.run([
-        str(args.emsdk.resolve() / "upstream/emscripten/emcmake"), "cmake",
+        sys.executable, str(args.emsdk.resolve() / "upstream/emscripten/emcmake.py"), "cmake",
         "-S", str(source), "-B", str(build_root), "-G", "Ninja",
         "-DCMAKE_BUILD_TYPE=Release",
         f"-DINFERNUX_WEB_CPYTHON_SOURCE={args.cpython_source.resolve()}",
