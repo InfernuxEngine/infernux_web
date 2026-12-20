@@ -223,6 +223,7 @@ std::shared_ptr<infernux::rhi::ComputeHostServices> g_computeServices;
 std::unique_ptr<infernux::web::WebGpuComputeQueue> g_computeQueue;
 std::unique_ptr<infernux::rhi::ComputeHost> g_computeHost;
 infernux::FrameWorkOwner g_frameWork;
+infernux::FrameWorkOwner::SourceId g_assetLoadSource = 0;
 std::unique_ptr<infernux::raytracing::RayWorldGeometry> g_worldRayGeometry;
 std::unique_ptr<infernux::raytracing::RayWorldMaterials> g_worldRayMaterials;
 infernux::RhiSceneRenderer g_sceneRenderer;
@@ -1317,6 +1318,9 @@ void Frame(bool synchronizeScreen)
         if (g_worldRayMaterials)
             (void)g_frameWork.AdvanceDependency(g_worldRayMaterials->PreparationSource(), gpuAvailability);
     }
+    // Idle sources sleep after observation. The Python scene transaction
+    // above may have enqueued new work since the previous opportunity.
+    g_frameWork.Wake(g_assetLoadSource);
     g_frameWork.AdvanceEarly();
     if (!g_runtimeFrameFailed && acceptLogic) {
         auto &sceneManager = infernux::SceneManager::Instance();
@@ -1949,7 +1953,7 @@ void StartSurface()
 #if defined(INFERNUX_WEB_ENGINE_RUNTIME)
     // The ready callback installs the cooked catalog and queues the first scene.
     // Admit its asset jobs through the same frame owner that pumps inline work.
-    g_frameWork.AddSource(infernux::AssetRegistry::Instance().GetAssetLoadWorkSource(g_frameWork));
+    g_assetLoadSource = g_frameWork.AddSource(infernux::AssetRegistry::Instance().GetAssetLoadWorkSource(g_frameWork));
 #endif
     std::printf("INFERNUX_WEBGPU_DEVICE_READY format=%d\n", static_cast<int>(g_surfaceFormat));
     g_lastFrameTimeMilliseconds = emscripten_get_now();
