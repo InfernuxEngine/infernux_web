@@ -1946,6 +1946,11 @@ void StartSurface()
     Py_DECREF(result);
     Py_DECREF(details);
 
+#if defined(INFERNUX_WEB_ENGINE_RUNTIME)
+    // The ready callback installs the cooked catalog and queues the first scene.
+    // Admit its asset jobs through the same frame owner that pumps inline work.
+    g_frameWork.AddSource(infernux::AssetRegistry::Instance().GetAssetLoadWorkSource(g_frameWork));
+#endif
     std::printf("INFERNUX_WEBGPU_DEVICE_READY format=%d\n", static_cast<int>(g_surfaceFormat));
     g_lastFrameTimeMilliseconds = emscripten_get_now();
     infernux::InputManager::Instance().BeginFrame();
